@@ -1,0 +1,19 @@
+7. Contextual example-sentence retrieval 【UPDATED】
+
+The user expects roughly four useful examples for a selected word or phrase, followed by a section for other materially different uses.
+
+Retrieval pipeline
+
+Resolve the selected surface form to a lemma or phrase before searching.
+Identify the sense/construction used in the current utterance + sequence context.
+Retrieve candidates from configured lawful sources:
+
+Locally stored JMdict/Jitendex-compatible sense-linked examples (precision on the specific sense).
+Tatoeba Japanese-English sentences (broad coverage, textbook-register — label register honestly).
+Optionally a licensed subtitle corpus (e.g. JESC) for colloquial-register coverage, subject to licence review.
+Rank by: sense match (must) → register match (weighted; colloquial register preferred when the anime context is colloquial) → naturalness → learner usefulness → diversity.
+Prefer four examples that demonstrate the contextual sense without near-duplicates.
+Separate materially different senses/constructions into a secondary section below.
+If fewer than four good examples exist, show the available number honestly. Never invent corpus quotations to fill a quota.
+AI-generated examples may supplement gaps and must be clearly labelled AI-generated example — never attributed to a corpus or dictionary.
+Preserve attribution, source URL and licence on every retrieved example.

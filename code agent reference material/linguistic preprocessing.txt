@@ -1,0 +1,12 @@
+Stage 3 — Linguistic preprocessing 【UPDATED】
+
+Deterministic processing before any deep LLM analysis:
+
+Japanese tokenisation and morphological analysis (tokenizer adapter).
+Lemma/dictionary-form, reading, POS, conjugation, source character offsets in display_text UTF-16 space, plus a raw_span back-reference (see §6).
+Dictionary lookup where a matching entry exists.
+Approximate JLPT level per sense where possible; per lemma otherwise; unclassified if unknown. Never fabricate a level.
+Anime-register frequency signal (from an imported anime-subtitle frequency list): store frequency_rank and frequency_percentile per lemma. This is what prevents over-highlighting common colloquial words. 【NEW】
+Grammar pattern detection via a curated GrammarPatternDetector (token-sequence + POS rules), with an LLM fallback only when the user selects a multi-token span that the detector cannot match. 【NEW】
+Confusable-construction lookup: check the selection against the curated confusables table (see §8.3). This gates whether "why not alternatives" runs at all. 【NEW】
+Text-span invariant. Every token and selectable phrase maps back to exact original text. Offsets follow the contract in §6. 

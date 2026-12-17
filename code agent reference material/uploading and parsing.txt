@@ -1,0 +1,7 @@
+Stage 1 — Upload and parse
+
+Accept .srt and .vtt in the MVP.
+Encoding: see §4.1.
+Parsing must handle: multi-line cues; optional cue numbers; WEBVTT headers, NOTE, STYLE, cue settings (e.g. align:start position:10%), inline timestamps (e.g. <00:00:01.000>), voice tags (<v Speaker>), class tags (<c.class>); SRT inline tags (<i>, <b>, <font color="#...">); ASS-style tags ({\an8}) that appear in some SRTs; BOM; CRLF; empty cues; overlapping cues. 【UPDATED】
+Preserve original text (raw_text) and produce a display_text (tags stripped/normalised) with an explicit offset map (see §6). 【UPDATED】
+Validate file type (not just extension), size, and parse output. Generate stable internal cue IDs independent of visible subtitle numbering.

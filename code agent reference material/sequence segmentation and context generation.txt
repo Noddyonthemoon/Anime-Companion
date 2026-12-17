@@ -1,0 +1,45 @@
+Stage 4 — Sequence segmentation and context generation 【UPDATED】
+
+A sequence is a meaningful conversational block. It may cover a few seconds or several minutes. Sequences link to Utterances, not directly to cues.
+
+Hybrid method, made stable:
+
+Deterministic grouping first: cue order, temporal gaps, punctuation, utterance boundaries. This produces a base segmentation.
+LLM review of bounded groups: the model may merge adjacent base groups or relabel them, but it may not freely split them. This keeps segmentation stable across re-processing.
+Store a segmentation_version and a segmentation_hash. Re-segment only on algorithm or prompt-version change, not on every reprocess.
+Provide a manual boundary adjustment affordance (even if debug-only) so a wrong boundary can be corrected without code changes.
+Speaker identity rule: subtitles almost never identify speakers. Do not invent speaker_a/speaker_b. Use turn indices (turn_1, turn_2) based on cue alternation and known speaker labels where the format provides them; otherwise participants: null and speaker_attribution: "unavailable". Downstream analysis must say "the speaker of turn 1 appears frustrated, inferred from …" with a confidence label — never "Character A is frustrated". 【UPDATED】
+
+Structured context fields:
+
+json
+{
+  "sequence_id": "seq_0008",
+  "utterance_ids": ["utt_0021", "utt_0022", "utt_0023"],
+  "summary": "Two familiar speakers disagree about whether to give up.",
+  "topic": "A disagreement about abandoning a plan",
+  "participants": null,
+  "speaker_attribution": "unavailable",
+  "turn_order": ["turn_1", "turn_2", "turn_1"],
+  "setting": { "value": null, "evidence": "not available from subtitles" },
+  "tone": ["frustrated", "determined"],
+  "register": "casual",
+  "emotional_progression": ["dismissal", "resistance", "exasperation"],
+  "inferences": [
+    {
+      "claim": "The speakers appear familiar with one another.",
+      "confidence": "medium",
+      "evidence_utterance_ids": ["utt_0021", "utt_0023"]
+    }
+  ],
+  "unknowns": ["physical location", "visual actions", "speaker identities"]
+}
+Rules:
+
+Do not claim to know setting, facial expression, physical action, speaker identity, or vocal emotion from subtitles alone.
+Distinguish explicit information from inference from unknown.
+Keep summaries concise; they are passed into analysis prompts.
+Context is level-independent.
+Store prompt/schema version so context can be regenerated when the prompt changes.
+Batch 5–10 sequences per LLM call with structured output to keep cost bounded. 【NEW】
+Offer a "skip sequence context" mode for users who want to save tokens; the reading view and deterministic NLP still work without it. 【NEW】

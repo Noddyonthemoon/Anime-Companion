@@ -1,0 +1,142 @@
+import type {
+  AnalysisRequest,
+  AnalysisResponse,
+  EncodingPreviewResponse,
+  Episode,
+  EpisodeUpdate,
+  EpisodeUtterancesResponse,
+  HealthResponse,
+} from "../types/api";
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8000";
+
+export class ApiError extends Error {
+  status: number;
+  detail: unknown;
+
+  constructor(message: string, status: number, detail: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function parseResponse<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { detail: text };
+    }
+  }
+  if (!res.ok) {
+    const detail = (data as { detail?: unknown } | null)?.detail ?? res.statusText;
+    const msg =
+      typeof detail === "string"
+        ? detail
+        : typeof detail === "object" && detail !== null && "message" in detail
+          ? String((detail as { message: unknown }).message)
+          : `Request failed (${res.status})`;
+    throw new ApiError(msg, res.status, detail);
+  }
+  return data as T;
+}
+
+export async function fetchHealth(): Promise<HealthResponse> {
+  const res = await fetch(`${API_BASE}/api/health`, { cache: "no-store" });
+  return parseResponse<HealthResponse>(res);
+}
+
+export async function listEpisodes(): Promise<Episode[]> {
+  const res = await fetch(`${API_BASE}/api/episodes`, { cache: "no-store" });
+  const data = await parseResponse<{ episodes: Episode[] }>(res);
+  return data.episodes;
+}
+
+export async function previewUpload(
+  file: File,
+  encoding?: string
+): Promise<EncodingPreviewResponse> {
+  const form = new FormData();
+  form.append("file", file);
+  if (encoding) {
+    form.append("encoding", encoding);
+  }
+  const res = await fetch(`${API_BASE}/api/episodes/preview`, {
+    method: "POST",
+    body: form,
+  });
+  return parseResponse<EncodingPreviewResponse>(res);
+}
+
+export async function uploadEpisode(params: {
+  file: File;
+  animeTitle: string;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+  displayTitle?: string | null;
+  encoding?: string;
+}): Promise<Episode> {
+  const form = new FormData();
+  form.append("file", params.file);
+  form.append("anime_title", params.animeTitle);
+  if (params.seasonNumber !== undefined && params.seasonNumber !== null) {
+    form.append("season_number", String(params.seasonNumber));
+  }
+  if (params.episodeNumber !== undefined && params.episodeNumber !== null) {
+    form.append("episode_number", String(params.episodeNumber));
+  }
+  if (params.displayTitle) {
+    form.append("display_title", params.displayTitle);
+  }
+  if (params.encoding) {
+    form.append("encoding", params.encoding);
+  }
+  const res = await fetch(`${API_BASE}/api/episodes`, {
+    method: "POST",
+    body: form,
+  });
+  return parseResponse<Episode>(res);
+}
+
+export async function updateEpisodeMetadata(
+  episodeId: string,
+  payload: EpisodeUpdate
+): Promise<Episode> {
+  const res = await fetch(`${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<Episode>(res);
+}
+
+export async function deleteEpisode(episodeId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}`, {
+    method: "DELETE",
+  });
+  await parseResponse<{ deleted: boolean }>(res);
+}
+
+export async function fetchEpisodeUtterances(
+  episodeId: string
+): Promise<EpisodeUtterancesResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}/utterances`,
+    { cache: "no-store" }
+  );
+  return parseResponse<EpisodeUtterancesResponse>(res);
+}
+
+export async function requestAnalysis(payload: AnalysisRequest): Promise<AnalysisResponse> {
+  const res = await fetch(`${API_BASE}/api/analysis`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<AnalysisResponse>(res);
+}

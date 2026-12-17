@@ -1,0 +1,36 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Runtime & user data (never commit uploads or DB)
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.hypothesis/
+*.egg-info/
+
+# Frontend / Node / Deno
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/dist/
+node_modules/
+.next/
+npm-debug.log*
+.deno/
+
+# OS / Editor
+.DS_Store
+*.swp
+.vscode/
+.idea/

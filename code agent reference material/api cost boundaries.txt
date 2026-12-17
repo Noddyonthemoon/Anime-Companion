@@ -1,0 +1,23 @@
+9. Caching, rate limiting, and API cost control 【UPDATED】
+
+Cache layers and keys
+
+Cache	Key
+Episode parse	file checksum + parser version + raw-to-display transform version
+Utterance assembly	episode revision + assembly strategy + assembly version
+Linguistic preprocessing	cue/utterance text + NLP version + dictionary dataset version + tokenizer version + frequency dataset version
+Sequence context	episode revision + utterance membership + segmentation version + context prompt/schema version
+Core contextual analysis	episode revision + utterance_id + selection span/text + selection type + sequence-context hash + prompt/schema version + provider + model — not learner level
+Learner overlay	core_analysis_id + learner_level + known_vocab_hash
+Example retrieval	lemma/phrase + sense/construction + language direction + corpus version + register preference
+Request behaviour
+
+First selection: fetch cached core + overlay; on miss, enqueue one job per cache key. Coalesce duplicate concurrent jobs into one.
+While pending: skeleton card; the user can keep reading.
+Repeat selection: return cached result.
+Rapid selection changes: cancel or ignore stale UI responses; a slow earlier request must not overwrite the current selection.
+Level toggle: recompute overlay only; core analysis is served from cache.
+Per-session concurrency cap on LLM jobs; queue excess.
+Timeouts, bounded retries, token/output budgets.
+Log model, prompt version, latency, approximate token usage, errors. Never log API keys.
+"Regenerate explanation" later creates a new core analysis version rather than overwriting the previous one.

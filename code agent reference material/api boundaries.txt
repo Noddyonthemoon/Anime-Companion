@@ -1,0 +1,38 @@
+11. API boundaries 【UPDATED】
+
+REST initially. Typed request/response models generated from or kept in sync with FastAPI schemas.
+
+text
+POST   /api/episodes                         Upload subtitle file + metadata
+GET    /api/episodes                         List episodes
+GET    /api/episodes/{episode_id}            Episode details + processing status
+DELETE /api/episodes/{episode_id}            Delete episode + file + caches + analyses
+GET    /api/episodes/{episode_id}/utterances Ordered utterances + display tokens (NO timestamps)
+GET    /api/episodes/{episode_id}/contexts   Sequence contexts (summaries; no timecodes)
+GET    /api/utterances/{utterance_id}        Utterance text + token annotations (NO timestamps)
+POST   /api/analysis                         Request contextual analysis (word/phrase/grammar/utterance)
+GET    /api/analysis/{analysis_id}           Retrieve analysis / job status
+POST   /api/analysis/{analysis_id}/deep      Request deep tier for a quick-tier analysis
+GET    /api/dictionary/lookup                Local dictionary lookup (senses fetched on click)
+GET    /api/examples/search                  Ranked corpus examples
+GET    /api/settings                         Read learner settings
+PATCH  /api/settings                         Update learner settings
+Notes:
+
+Normal cue/utterance responses omit start_ms, end_ms, and any formatted timecode. If a future audio feature needs timings, expose them through a separate playback API — never accidentally leak them into the reading payload. Enforced by contract tests.
+The Utterance payload is lightweight: tokens with surface, lemma, reading, pos, jlpt_level_estimate, frequency_rank (nullable), offsets, and alignment flag. Full dictionary senses are fetched on click via /api/dictionary/lookup, not embedded per token. 【NEW】
+Selection requests resolve server-side to an utterance and validate the span against stored text.
+Example request:
+
+json
+{
+  "episode_id": "episode_uuid",
+  "cue_id": "cue_0105",
+  "selection_type": "phrase",
+  "selected_text": "仕方ない",
+  "start_offset_utf16": 4,
+  "end_offset_utf16": 8,
+  "learner_level": "N3",
+  "tier": "quick"
+}
+The server resolves cue_id → utterance_id, re-validates the span against the utterance text, and never trusts arbitrary offsets from the browser.

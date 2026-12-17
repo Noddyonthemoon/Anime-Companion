@@ -1,0 +1,71 @@
+Stage 5 — On-demand contextual analysis 【UPDATED】
+
+Deep analysis is generated lazily on first selection of a word, phrase, grammar construction, or utterance. Never per visible cue during upload.
+
+Two-tier analysis: 【NEW】
+
+Quick tier (target: ~1–2 s): contextual_meaning, natural_translation, literal_meaning (when useful), why_this_expression, top 2 examples. Enough to answer the immediate question.
+Deep tier (on explicit "go deeper" or after a short idle): full schema below — alternatives, full nuance/pragmatics, four examples, other important uses, related expressions, learner_notes.
+Cache both tiers separately. The UI shows quick by default with an expandable "more" section.
+Context assembly budget (explicit caps): 【NEW】
+
+Selected utterance text (full) + up to 2 neighbouring utterances.
+Sequence context summary (already compact).
+Dictionary candidates: top 3 senses.
+Examples: up to 4 (quick tier: 2).
+Learner overlay: selected level + known-vocab count.
+Total prompt token cap enforced; if exceeded, trim the neighbour window first, then dictionary candidates.
+Core vs overlay split: 【NEW】
+
+Core analysis is level-independent: contextual meaning, why this expression, alternatives (when confusables apply), nuance, grammar, examples. Cache key does not include learner level.
+Learner overlay is small and level-dependent: which items are above the user's level, learner_notes, which lower-level items to suppress in the explanation. Generated cheaply (often deterministically from JLPT + frequency annotations) and cached separately, keyed on core_analysis_id + learner_level + known_vocab_hash.
+Changing the JLPT setting re-computes the overlay only. Toggling "show all annotations" is a pure presentation filter and triggers no generation at all.
+Constrained alternatives: 【NEW】 only ask "why not X" when the selected expression matches a curated confusable entry (see §8.3). Otherwise the model is instructed to say "no clearly more natural alternative" rather than manufacturing one.
+
+The model response validates against a strict Pydantic/JSON schema. On validation failure, retry once with a repair instruction, then surface a recoverable error — never silently return malformed content.
+
+Suggested core response shape:
+
+json
+{
+  "selection": {
+    "text": "仕方ない",
+    "lemma": "仕方ない",
+    "reading": "しかたない",
+    "selection_type": "phrase",
+    "utterance_id": "utt_0022",
+    "span_utf16": { "start": 4, "end": 8 }
+  },
+  "contextual_meaning": "There is nothing that can be done about it.",
+  "literal_meaning": "There is no way/method.",
+  "natural_translation": "It can't be helped.",
+  "why_this_expression": "...",
+  "why_not_alternatives": [],
+  "nuance": {
+    "tone": ["resigned"],
+    "register": "casual",
+    "pragmatic_function": "...",
+    "confidence": "medium",
+    "evidence_utterance_ids": ["utt_0021", "utt_0022"]
+  },
+  "grammar": [
+    { "pattern": "～たって", "function": "colloquial ～ても", "level_estimate": "N2", "confidence": "medium" }
+  ],
+  "examples": [
+    {
+      "sentence": "...",
+      "reading": "...",
+      "translation": "...",
+      "usage_note": "...",
+      "sense": "...",
+      "register": "colloquial",
+      "source_type": "corpus",
+      "source_name": "...",
+      "source_url": "...",
+      "licence": "..."
+    }
+  ],
+  "other_important_uses": [],
+  "related_expressions": []
+}
+Illustrative, not frozen. Keep it typed, versioned, validated.

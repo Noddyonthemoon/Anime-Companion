@@ -1,0 +1,31 @@
+8. JLPT-aware presentation 【UPDATED】
+
+JLPT level data is approximate (no single official exhaustive list exists). Record dataset provenance and version. Two further realities shape the design:
+
+8.1 Register reality 【NEW】
+
+JLPT lists are built from written/academic frequency. Anime dialogue has a very different distribution: やっぱり, なんか, ちょっと, そういえば, めっちゃ are extremely frequent in speech yet often N3–N2 by JLPT or unclassified. Applying a naive "N3 learner sees N2/N1 highlighted" rule would make the screen a Christmas tree of common colloquial words.
+
+Solution: difficulty highlight = JLPT level and anime-frequency signal.
+
+Store frequency_rank and frequency_percentile per lemma from an imported anime-subtitle frequency list.
+A word that is above the learner's JLPT level but in the top-N most frequent anime-speech words (default N=2000, configurable) is not highlighted by default; it is labelled "common in speech" in the analysis panel instead.
+The rule is a presentation filter. The underlying analysis is unchanged.
+8.2 Sense-level classification 【NEW】
+
+JLPT is word-level, but many words have a common N4 sense and an N1 sense. Attach the level to the sense when the dictionary data supports it; otherwise attach to the lemma; otherwise unclassified. Grammar-level JLPT lists are even softer than vocabulary lists — mark grammar level estimates confidence: low and colour-code grammar on a separate visual scale (underline/border/icon), not the vocabulary colour scale.
+
+8.3 Curated confusables table 【NEW】
+
+Store a curated table of confusable constructions/pairs (seed examples: てしまう vs ちゃう vs てある, は vs が, わけではない vs わけがない vs わけにはいかない, そうだ vs ようだ vs らしい, ても vs たって, から vs ので vs ため, しか vs だけ vs ばかり, はず vs べき, ことにしている vs ようにしている, ところだ vs たところだ). The why_not_alternatives field is populated only when the selected expression matches a table entry. This is a small data investment that dramatically reduces hallucinated comparisons.
+
+8.4 Default display rule
+
+Learner level N3 → show N2 and N1 vocabulary/grammar by default, except items marked "common in anime speech".
+N2 → show N1 (same exception).
+N4 → show N3/N2/N1 (same exception).
+N5 → show N4–N1 (same exception).
+N1 → show only items marked advanced, rare, specialised, or outside the level dataset.
+"Show all annotations" toggle overrides the filter for the whole episode; it is a presentation filter and triggers no generation.
+Unknown classification → neutral dotted underline + unclassified label. Never a fabricated difficulty colour.
+Suggested visual rule: one level above learner → amber; two or more above → red (intensity increasing with distance); unknown → dotted underline; grammar/phrases/pragmatics → separate treatment. Never colour-only; include a label/tooltip and a visible legend.

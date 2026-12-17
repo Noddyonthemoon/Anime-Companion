@@ -1,0 +1,44 @@
+4. Core user experience
+
+4.1 Episode setup
+
+User uploads .srt or .vtt.
+Encoding pipeline: detect BOM → try UTF-8 → try UTF-16 → fall back to a detector → if uncertain, show a decoded-text preview and let the user choose the encoding before committing. Never silently mojibake. 【UPDATED】
+Infer a likely anime title, season and episode from the filename when possible. Treat the guess as a suggestion; provide editable title, season, episode fields.
+User enters a JLPT display level: N5–N1. Default N3, configurable.
+Show processing status: uploaded → parsed → utterances assembled → linguistic preprocessing complete → sequence context created → ready. 【UPDATED】
+The user should not have to understand subtitle internals or timecode formats.
+4.2 Subtitle reading view
+
+Desktop-first two-column layout:
+
+Left: episode subtitle/utterance list in source order, grouped subtly by sequence.
+Right: contextual analysis panel for the selected item.
+Furigana is an optional setting; original Japanese remains canonical.
+JLPT difficulty colour is reserved for lexical/grammar difficulty. Use other visual treatments (underline, border, small icon, labelled section) for grammar, phrases, pragmatics so colours keep one meaning.
+Accessibility: keyboard focus states, token-level keyboard navigation (arrow keys), screen-reader labels like "N2 vocabulary: 仕方ない, reading しかたない", and a visible legend for the colour/underline system. 【UPDATED】
+Timestamp rule — mandatory. Parsed start/end times are retained in the backend and data model for cue ordering and future audio sync. They must not appear in the subtitle list or analysis panel. Not 00:12:03, not 12:03, not raw SRT/VTT timecodes, not a visible timestamp column. Enforced by contract tests (see creation.md, Milestone 1).
+
+4.3 Selection behaviour 【UPDATED】
+
+Support four selection types, all resolved server-side to an utterance-scoped span:
+
+Word: click a token. Shows lemma, reading, POS, contextual meaning, senses, examples.
+Phrase: select multiple adjacent tokens within one utterance. Resolves the expression as a whole before falling back to separate word lookups.
+Grammar: select or click a recognised construction (from the pattern detector or the confusables table). Explains pattern, function, form, nuance, contrasts.
+Whole utterance: click the line background or a line action. Explains the sentence as a whole, including syntax and pragmatics.
+Utterance boundary rule: selections are bounded to a single Utterance in v1. If the user's drag would span two utterances, snap to the utterance containing the selection start and show a subtle hint. Cross-utterance phrase selection is a future feature. 【NEW】
+
+When a user selects a token, the request includes the parent cue_id, the utterance_id (resolved server-side), and exact UTF-16 source spans. The server validates that the span matches the stored text; it never trusts arbitrary offsets from the browser.
+
+4.4 Second-screen / companion mode 【NEW】
+
+The realistic workflow is: user pauses the anime in another window, alt-tabs or glances at this app, clicks a line, reads, resumes. Design for that explicitly.
+
+Companion mode toggle: larger click targets, denser line spacing, keyboard-first. Default off; auto-suggested when the window is narrow or side-by-side.
+Search box: search by Japanese text or romaji. Results highlight in the subtitle list. No timecodes.
+Sequence navigation: a compact strip showing "Sequence 4 of 31 · <one-line summary>" with prev/next. Uses the sequence summary, never a timecode.
+Keyboard shortcuts: j/k next/prev utterance, Enter analyze selected, f toggle furigana, / focus search, Esc clear selection, arrow keys move between tokens.
+Pin current selection: keep the selected line in view as the user scrolls.
+Persist last-selected cue per episode in localStorage (not server) so returning to an episode resumes where the user was.
+Progressive disclosure in the analysis panel: summary card on top; collapsible sections for grammar, examples, other uses, related expressions. Remember expanded state per selection.

@@ -1,0 +1,84 @@
+10. Data model 【UPDATED】
+
+Episode
+
+id (UUID), anime_title, season_number (nullable), episode_number (nullable), display_title (nullable)
+source_filename, file_checksum, subtitle_format (srt/vtt), language (default ja)
+status (uploaded, parsing, assembling, preprocessing, segmenting, ready, failed)
+parser_version, raw_to_display_transform_version, assembly_version, nlp_version
+created_at, updated_at
+SubtitleCue
+
+id, episode_id, cue_order
+start_ms, end_ms — internal only
+raw_text, display_text, plain_text
+utterance_id (nullable until assembled)
+raw_to_display_map (JSON; see §6)
+Utterance 【NEW】
+
+id, episode_id, utterance_order
+cue_ids (ordered JSON array)
+text (joined display text)
+start_cue_id, end_cue_id
+cue_offset_map (JSON: [{cue_id, utterance_start, utterance_end, cue_local_start, cue_local_end}] in UTF-16)
+assembly_strategy (deterministic_v1 / llm_reviewed_v1)
+assembly_version
+sequence_id (nullable until segmented)
+SequenceContext
+
+id, episode_id, sequence_order
+utterance_ids (ordered JSON array; not cue_ids)
+summary, topic, tone, register, emotional_progression
+participants (nullable), speaker_attribution, turn_order
+structured_context_json, confidence, unknowns
+prompt_version, schema_version, segmentation_version, segmentation_hash
+TokenAnnotation
+
+id, cue_id, utterance_id (redundant, for fast lookup), display_start_utf16, display_end_utf16, raw_span
+surface_form, lemma, reading, part_of_speech, conjugation
+jlpt_level_estimate (nullable), jlpt_sense_id (nullable), jlpt_confidence
+frequency_rank, frequency_percentile (anime-register signal)
+dictionary_entry_id (nullable), annotation_source, dataset_version, alignment (ok / unreliable)
+ContextualAnalysis (core)
+
+id, episode_id, utterance_id, selection_type, selected_text
+start_offset_utf16, end_offset_utf16
+context_hash, provider, model, prompt_version, schema_version
+tier (quick / deep), result_json, status, created_at, updated_at
+LearnerOverlay 【NEW】
+
+id, core_analysis_id, learner_id, learner_level, known_vocab_hash
+overlay_json (above-level items, learner_notes, suppression list)
+created_at
+ExampleSentence
+
+id, lemma_or_phrase, sense_id (nullable), sentence, reading (nullable), translation (nullable)
+register (written / neutral / colloquial / slang)
+source_name, source_url, licence, attribution, corpus_version
+is_ai_generated
+UserSettings
+
+id, jlpt_level, furigana_enabled, show_all_annotations, preferred_translation_language, companion_mode_default, frequency_suppress_threshold
+KnownVocabulary 【NEW — stub】
+
+id, learner_id, lemma, sense_id (nullable), added_at, source (manual / import / list)
+Used for known_vocab_hash in the overlay key and for suppressing already-known items in learner_notes. Full study scheduling is out of scope for the MVP.
+
+ExpressionEncounter 【NEW — stub】
+
+id, learner_id, lemma_or_phrase, sense_id (nullable)
+first_cue_id, first_episode_id, last_cue_id, last_episode_id, times_seen
+linked_analysis_ids (JSON array)
+created_at, updated_at
+Enables the "you've seen this before" feature later without a schema migration.
+
+ConfusableEntry 【NEW】
+
+id, canonical_form, aliases (JSON array)
+confusable_with (JSON array of canonical forms)
+notes, level_estimate, confidence
+curated_by, curated_at
+GrammarPattern 【NEW】
+
+id, pattern_id, token_pattern (JSON: sequence of {surface_or_lemma, pos, wildcard})
+display_form, function, level_estimate, confidence, confusable_with (JSON array)

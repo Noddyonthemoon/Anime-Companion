@@ -1,0 +1,20 @@
+WEBVTT
+Kind: captions
+Language: ja
+
+NOTE Synthetic Japanese VTT fixture for Milestone 1 tests (licensed: CC0 / project-synthetic).
+
+STYLE
+::cue {
+  color: white;
+}
+
+00:00:01.000 --> 00:00:02.400 align:start position:10%
+<v ユイ>明日の<00:00:01.500>予定は
+まだ<c.highlight>決まっていない</c>
+
+00:00:02.600 --> 00:00:04.100
+けど、絶対に行こうね！
+
+00:00:05.000 --> 00:00:06.500
+本当に大丈夫かな？

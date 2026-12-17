@@ -1,0 +1,8 @@
+Stage 2 — Utterance assembly 【NEW】
+
+A Utterance is the sentence-level unit a learner reasons about. Cue boundaries are timing artifacts; utterance boundaries are linguistic.
+
+Naive v1 assembly: group consecutive cues into an utterance when (a) the time gap between cues is < 500 ms (configurable) and (b) the preceding cue does not end with sentence-final punctuation (。！？… ) and (c) the combined cue count stays ≤ 3 (configurable). Emit assembly_strategy: "deterministic_v1".
+Refined later: allow the sequence-segmentation LLM pass (Stage 4) to propose utterance boundary fixes, stored as assembly_strategy: "llm_reviewed_v1". Never silently re-assemble; version the strategy.
+Store an explicit cue-offset map: for each cue in the utterance, (cue_id, utterance_start, utterance_end, cue_local_start, cue_local_end) in UTF-16. This is what makes cross-cue selection well-defined.
+Utterances are immutable once ready; re-assembly requires a new assembly_version and invalidates downstream caches keyed on utterance_id + assembly_version.

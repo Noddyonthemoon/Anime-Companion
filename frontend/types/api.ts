@@ -1,0 +1,192 @@
+export interface HealthResponse {
+  status: string;
+  app_env: string;
+  llm_provider: string;
+  llm_model: string;
+  database_ok: boolean;
+}
+
+export interface EpisodeMetadataGuess {
+  anime_title: string;
+  season_number: number | null;
+  episode_number: number | null;
+  display_title: string | null;
+}
+
+export interface EncodingCandidate {
+  encoding: string;
+  preview_lines: string[];
+  is_recommended: boolean;
+}
+
+export interface EncodingPreviewResponse {
+  filename: string;
+  subtitle_format: string;
+  detected_encoding: string;
+  confidence: number;
+  uncertain: boolean;
+  candidates: EncodingCandidate[];
+  guess: EpisodeMetadataGuess;
+}
+
+export interface Episode {
+  id: string;
+  anime_title: string;
+  season_number: number | null;
+  episode_number: number | null;
+  display_title: string | null;
+  source_filename: string;
+  subtitle_format: string;
+  encoding_used: string;
+  language: string;
+  status: string;
+  cue_count: number;
+  utterance_count: number;
+  parser_version: string;
+  raw_to_display_transform_version: string;
+  assembly_version: string;
+  nlp_version: string;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EpisodeUpdate {
+  anime_title: string;
+  season_number: number | null;
+  episode_number: number | null;
+  display_title: string | null;
+}
+
+export interface RawSpanRef {
+  cue_id: string;
+  raw_start_utf16: number;
+  raw_end_utf16: number;
+}
+
+export interface TokenSpan {
+  id: string;
+  cue_id: string;
+  utterance_id: string;
+  token_order: number;
+  surface: string;
+  lemma: string;
+  reading: string | null;
+  pos: string;
+  jlpt_level_estimate: string | null;
+  frequency_rank: number | null;
+  display_start_utf16: number;
+  display_end_utf16: number;
+  utterance_start_utf16: number;
+  utterance_end_utf16: number;
+  raw_span: RawSpanRef;
+  alignment: "ok" | "unreliable";
+}
+
+export interface CueOffsetMapItem {
+  cue_id: string;
+  utterance_start: number;
+  utterance_end: number;
+  cue_local_start: number;
+  cue_local_end: number;
+}
+
+/** Public Utterance shape. Strictly excludes start_ms/end_ms and timecodes. */
+export interface Utterance {
+  id: string;
+  episode_id: string;
+  utterance_order: number;
+  cue_ids: string[];
+  text: string;
+  start_cue_id: string;
+  end_cue_id: string;
+  cue_offset_map: CueOffsetMapItem[];
+  assembly_strategy: string;
+  assembly_version: string;
+  tokens: TokenSpan[];
+}
+
+export interface EpisodeUtterancesResponse {
+  episode_id: string;
+  status: string;
+  utterance_count: number;
+  utterances: Utterance[];
+}
+
+export type SelectionType = "word" | "phrase" | "grammar" | "utterance";
+export type LearnerLevel = "N5" | "N4" | "N3" | "N2" | "N1";
+export type AnalysisTier = "quick" | "deep";
+
+export interface AnalysisRequest {
+  episode_id?: string;
+  cue_id?: string;
+  utterance_id?: string;
+  selection_type: SelectionType;
+  selected_text: string;
+  start_offset_utf16: number;
+  end_offset_utf16?: number;
+  learner_level?: LearnerLevel;
+  tier?: AnalysisTier;
+}
+
+export interface AnalysisResponse {
+  id: string;
+  episode_id: string | null;
+  utterance_id: string | null;
+  provider: string;
+  model: string;
+  tier: AnalysisTier;
+  cached: boolean;
+  is_mock: boolean;
+  selection: {
+    text: string;
+    lemma: string;
+    reading: string | null;
+    selection_type: SelectionType;
+    utterance_id: string | null;
+    span_utf16: { start: number; end: number };
+  };
+  contextual_meaning: string;
+  literal_meaning: string | null;
+  natural_translation: string;
+  why_this_expression: string;
+  why_not_alternatives: string[];
+  nuance: {
+    tone: string[];
+    register: string;
+    pragmatic_function: string;
+    confidence: "low" | "medium" | "high";
+    evidence_utterance_ids: string[];
+  };
+  grammar: Array<{
+    pattern: string;
+    function: string;
+    level_estimate: string;
+    confidence: "low" | "medium" | "high";
+  }>;
+  examples: Array<{
+    sentence: string;
+    reading: string | null;
+    translation: string;
+    usage_note: string;
+    sense: string;
+    register: string;
+    source_type: "corpus" | "ai_generated";
+    source_name: string;
+    source_url: string | null;
+    licence: string | null;
+  }>;
+  other_important_uses: string[];
+  related_expressions: string[];
+  disclaimer: string | null;
+}
+
+export interface SelectionTarget {
+  episodeId: string;
+  utterance: Utterance;
+  selectionType: SelectionType;
+  selectedText: string;
+  startOffsetUtf16: number;
+  endOffsetUtf16: number;
+  token?: TokenSpan;
+}
