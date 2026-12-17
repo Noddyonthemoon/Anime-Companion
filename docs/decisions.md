@@ -19,3 +19,12 @@
 - **Context:** Initial M1 setup used `deno.json` because `node`/`npm` were not yet installed locally. To keep standard Next.js + npm tooling canonical before Milestone 2, Node.js was installed and the frontend was migrated to Node/npm.
 - **Decision:** Replaced `frontend/deno.json` with canonical `frontend/package.json` + `package-lock.json` (`dev`, `build`, `start`, `typecheck`, `test` via Vitest) while keeping Next.js, React, Tailwind CSS, and TypeScript versions aligned.
 - **Consequence:** Standard `npm install`, `npm run typecheck`, `npm run test`, `npm run build`, and `npm run dev` are the single supported frontend workflow.
+
+## M2 — Sense-level JLPT not available in current data sources
+
+JMdict-simplified has no JLPT tags on senses. OpenJLPT vocab JSON is
+lemma-level (`word, reading, meanings, level, examples`), not sense-level.
+`TokenAnnotation.jlpt_sense_id` remains nullable and unpopulated in M2.
+`jlpt_level_estimate` is lemma-level with `jlpt_confidence` reflecting
+source reliability (low for grammar, medium for OpenJLPT vocab, null for
+unclassified). Revisit if a sense-level JLPT dataset becomes available.
