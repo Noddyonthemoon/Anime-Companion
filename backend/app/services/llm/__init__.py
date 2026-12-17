@@ -5,7 +5,14 @@ from app.services.llm.base import (
     LLMProvider,
     LLMQuotaExhaustedError,
 )
-from app.services.llm.gemini_provider import GeminiConfigurationError, GeminiProvider
+from app.services.llm.gemini_provider import (
+    GeminiConfigurationError,
+    GeminiProvider,
+    check_gemini_models_availability,
+    get_cached_gemini_health,
+    is_model_unavailable,
+    sanitize_gemini_error_message,
+)
 from app.services.llm.mock_provider import MockProvider
 
 
@@ -21,6 +28,13 @@ def get_llm_provider(settings: Settings) -> LLMProvider:
                 fallback_models=settings.gemini_fallback_model_list,
                 timeout_ms=settings.gemini_timeout_ms,
                 rpm_cooldown_seconds=settings.gemini_rpm_cooldown_seconds,
+                sequence_review_max_output_tokens=settings.gemini_sequence_review_max_output_tokens,
+                sequence_batch_max_output_tokens=settings.gemini_sequence_batch_max_output_tokens,
+                quick_max_output_tokens=settings.gemini_quick_max_output_tokens,
+                deep_max_output_tokens=settings.gemini_deep_max_output_tokens,
+                sequence_thinking_level=settings.gemini_sequence_thinking_level,
+                quick_thinking_level=settings.gemini_quick_thinking_level,
+                deep_thinking_level=settings.gemini_deep_thinking_level,
             )
         except GeminiConfigurationError as exc:
             raise LLMConfigurationError(str(exc)) from exc
@@ -38,5 +52,9 @@ __all__ = [
     "LLMProvider",
     "LLMQuotaExhaustedError",
     "MockProvider",
+    "check_gemini_models_availability",
+    "get_cached_gemini_health",
     "get_llm_provider",
+    "is_model_unavailable",
+    "sanitize_gemini_error_message",
 ]

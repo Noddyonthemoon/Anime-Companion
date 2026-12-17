@@ -49,8 +49,16 @@ class Settings(BaseSettings):
     google_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.8-flash"
     gemini_fallback_models: str = ""
-    gemini_timeout_ms: int = 30000
+    gemini_timeout_ms: int = 60000
     gemini_rpm_cooldown_seconds: int = 60
+    gemini_sequence_review_max_output_tokens: int = 4096
+    gemini_sequence_batch_max_output_tokens: int = 8192
+    gemini_quick_max_output_tokens: int = 2048
+    gemini_deep_max_output_tokens: int = 4096
+    gemini_sequence_thinking_level: str = "MINIMAL"
+    gemini_quick_thinking_level: str = "LOW"
+    gemini_deep_thinking_level: str = "MEDIUM"
+    gemini_check_models_on_startup: bool = True
 
     analysis_max_concurrency: int = 2
     analysis_max_prompt_tokens: int = 2400

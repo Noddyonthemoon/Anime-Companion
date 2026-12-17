@@ -146,6 +146,55 @@ class SequenceBatchContextResponse(BaseModel):
     sequences: list[SequenceContextPayload] = Field(min_length=1)
 
 
+# ---------------------------------------------------------------------------
+# Flat Gemini-compatible structured-output schemas (no constraints/validators).
+# Post-parse validation runs through SequenceReviewResponse / SequenceBatchContextResponse.
+# ---------------------------------------------------------------------------
+
+
+class GeminiSequenceReviewGroupSchema(BaseModel):
+    base_group_ids: list[str]
+    label: str | None = None
+
+
+class GeminiSequenceReviewSchema(BaseModel):
+    groups: list[GeminiSequenceReviewGroupSchema]
+
+
+class GeminiSequenceSettingSchema(BaseModel):
+    value: str | None = None
+    evidence: str
+
+
+class GeminiSequenceInferenceSchema(BaseModel):
+    claim: str
+    confidence: str
+    evidence_utterance_ids: list[str]
+
+
+class GeminiSequenceContextSchema(BaseModel):
+    model_config = {"populate_by_name": True}
+
+    sequence_id: str
+    utterance_ids: list[str]
+    summary: str
+    topic: str
+    participants: list[str] | None = None
+    speaker_attribution: str = "unavailable"
+    turn_order: list[str]
+    setting: GeminiSequenceSettingSchema
+    tone: list[str]
+    register_label: str = Field(alias="register")
+    emotional_progression: list[str]
+    inferences: list[GeminiSequenceInferenceSchema]
+    unknowns: list[str]
+    confidence: str = "low"
+
+
+class GeminiSequenceBatchSchema(BaseModel):
+    sequences: list[GeminiSequenceContextSchema]
+
+
 class EpisodeSegmentRequest(BaseModel):
     skip_sequence_context: bool = False
     force: bool = False

@@ -55,15 +55,35 @@ To enable live contextual explanations using the official `google-genai` SDK:
    - Free-tier quotas are enforced **per Google Cloud project** (not per API key), measured in **RPM**, **TPM**, and **RPD** (daily quota resets at **midnight Pacific Time**, `America/Los_Angeles`).
    - Google no longer publishes fixed per-model RPD numbers in public docs; check your live project limits and current usage in **Google AI Studio** (`aistudio.google.com`).
    - Because free-tier RPD on `gemini-3.8-flash` can be tight (reportedly as low as ~20 RPD depending on project/time), this app:
-     - **Zero-LLM upload by default:** `POST /api/episodes` runs deterministic parsing, utterance assembly, and M2 NLP only (`sequence_status="pending"` or `"skipped"`), returning immediately with zero Gemini calls. Sequence context generation is explicitly user-triggered via `"Generate sequence context"` (`POST /api/episodes/{id}/segment`) with small Gemini batches (`batch_size=4`, `ThinkingLevel.LOW`) and bounded 503/504 retries (max 2 attempts).
+     - **Zero-LLM upload by default:** `POST /api/episodes` runs deterministic parsing, utterance assembly, and M2 NLP only (`sequence_status="pending"` or `"skipped"`), returning immediately with zero Gemini calls. Sequence context generation is explicitly user-triggered via `"Generate sequence context"` (`POST /api/episodes/{id}/segment`) with small Gemini batches (`batch_size=4`, compact token budget `1600`) and bounded 503/504 retries (max 2 attempts on the same model).
+     - **Generous thinking + JSON output budgets:** Thinking tokens count toward `max_output_tokens`, so defaults are set to `4096` (sequence review), `8192` (sequence batch context), `2048` (`quick`), and `4096` (`deep`), with `GEMINI_SEQUENCE_THINKING_LEVEL=MINIMAL` (stepping up to `LOW` on `gemini-3.8-flash` which rejects `MINIMAL`), `LOW` (`quick`), and `MEDIUM` (`deep`).
      - Never calls Gemini on upload for per-cue analysis, display toggles, JLPT filtering, furigana, scrolling, or `"Show all annotations"`.
      - Coalesces concurrent duplicate selections into one job and caps concurrency (`ANALYSIS_MAX_CONCURRENCY=2`).
-     - Backs off on transient `429`/`503`/timeouts (honouring `Retry-After`), falls back once across `GEMINI_FALLBACK_MODELS` on `404` or exhausted `429`, and places exhausted models into an **in-process cooldown** (until midnight Pacific for daily quota `429`, or `GEMINI_RPM_COOLDOWN_SECONDS` for repeated RPM `429`s; single-process deployment assumption).
+     - Backs off on transient `429`/`503`/timeouts (honouring `Retry-After`), falls back once across `GEMINI_FALLBACK_MODELS` on `404` or exhausted `429` only, does **not** retry/fallback on `400`/`401`/`403` or `MAX_TOKENS`, and places exhausted models into an **in-process cooldown** (until midnight Pacific for daily quota `429`, or `GEMINI_RPM_COOLDOWN_SECONDS` for repeated RPM `429`s; single-process deployment assumption).
      - Keeps the subtitle reading view and local JMdict dictionary usable even if quota is exhausted or the key is invalid.
 
-3. **Gemini Free-Tier Privacy Notice:**
+3. **Diagnostic Probe (`gemini_probe.py`):**
+   - To inspect which models your key can access and verify plain JSON + thinking + Pydantic schema behavior without burning bulk quota or printing secrets:
+     ```bash
+     cd backend
+     .venv/bin/python scripts/gemini_probe.py --with-low-schema
+     ```
+   - Add `--test-minimal` if you want to check whether a model accepts `ThinkingLevel.MINIMAL`.
+
+4. **Gemini Free-Tier Privacy Notice:**
    - On the **Gemini API free tier**, Google may use prompts and responses to improve its products, and human reviewers may read them.
    - This app sends only the selected utterance, up to 2 neighbouring utterances, the compact sequence summary, top 3 dictionary senses, and learner-level metadata. Never place API keys, personal secrets, or sensitive PII in subtitle files or prompts.
+
+### Gemini Troubleshooting Table
+
+| Error / Symptom | Meaning & Provider Action | What to Do |
+| :--- | :--- | :--- |
+| **`HTTP 400`** (`GeminiConfigurationError`) | Invalid request parameter (e.g., unsupported `ThinkingLevel`) or rejected `response_schema`. Schema-400 automatically falls back once to plain `response_mime_type="application/json"`; non-schema `400` never retries or loops across models. | Check the sanitized error message in logs/banner, run `scripts/gemini_probe.py --with-low-schema`, or adjust `GEMINI_SEQUENCE_THINKING_LEVEL` / `GEMINI_MODEL`. |
+| **`HTTP 401 / 403`** (`GeminiConfigurationError` -> `503`) | Missing, expired, or unauthorized API key. Fails immediately without retries or fallback. | Verify `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in `backend/.env` and restart the backend; the reading view remains usable meanwhile. |
+| **`HTTP 404`** (`model_unavailable`) | Configured model ID does not exist or is unavailable for this key/project. Marks model unavailable and falls back once across `GEMINI_FALLBACK_MODELS`. | Run `scripts/gemini_probe.py` to list reachable models and set `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` accordingly. |
+| **`HTTP 429`** (`RESOURCE_EXHAUSTED`) | Transient RPM/TPM uses bounded backoff+jitter (`Retry-After` honoured) before `GEMINI_RPM_COOLDOWN_SECONDS` + fallback. Daily RPD exhaustion sets a cooldown until midnight Pacific (`America/Los_Angeles`) and tries fallback once. | Wait for cooldown / midnight Pacific reset, reduce batch/selection rate, or inspect your project limits in Google AI Studio. |
+| **`HTTP 503 / 504` / Timeout** | Upstream service unavailable or deadline exceeded under load. Bounded retry (`max 2` attempts total) on the same model only; no cross-model fallback storm. | Retry in the UI (`Retry sequence context` / `Retry Analysis`); increase `GEMINI_TIMEOUT_MS` (default `60000`) if needed. |
+| **`MAX_TOKENS`** (`finish_reason=MAX_TOKENS`) | Thinking tokens + JSON output filled `max_output_tokens` and truncated the JSON. Never retries at the same low cap. | Raise `GEMINI_SEQUENCE_BATCH_MAX_OUTPUT_TOKENS` / `GEMINI_QUICK_MAX_OUTPUT_TOKENS` / `GEMINI_DEEP_MAX_OUTPUT_TOKENS` or lower `thinking_level`. |
 
 ### 3. Backend Setup & Run (FastAPI + SQLite)
 
@@ -124,8 +144,16 @@ See [`.env.example`](.env.example):
 - `GEMINI_API_KEY` / `GOOGLE_API_KEY`: backend-only secret key when `LLM_PROVIDER=gemini`
 - `GEMINI_MODEL`: `gemini-3.8-flash` (default)
 - `GEMINI_FALLBACK_MODELS`: optional comma-separated fallback list (e.g. `gemini-3.6-flash,gemini-3.5-flash-lite`)
-- `GEMINI_TIMEOUT_MS`: `30000`
+- `GEMINI_TIMEOUT_MS`: `60000`
 - `GEMINI_RPM_COOLDOWN_SECONDS`: `60`
+- `GEMINI_SEQUENCE_REVIEW_MAX_OUTPUT_TOKENS`: `4096`
+- `GEMINI_SEQUENCE_BATCH_MAX_OUTPUT_TOKENS`: `8192`
+- `GEMINI_QUICK_MAX_OUTPUT_TOKENS`: `2048`
+- `GEMINI_DEEP_MAX_OUTPUT_TOKENS`: `4096`
+- `GEMINI_SEQUENCE_THINKING_LEVEL`: `MINIMAL` (automatically uses `LOW` on `gemini-3.8-flash`)
+- `GEMINI_QUICK_THINKING_LEVEL`: `LOW`
+- `GEMINI_DEEP_THINKING_LEVEL`: `MEDIUM`
+- `GEMINI_CHECK_MODELS_ON_STARTUP`: `true` (runs `models.list()` once at boot outside tests; zero token burn)
 - `ANALYSIS_MAX_CONCURRENCY`: `2`
 - `ANALYSIS_MAX_PROMPT_TOKENS`: `2400`
 - `DATABASE_URL`: `sqlite:///../data/app.db`

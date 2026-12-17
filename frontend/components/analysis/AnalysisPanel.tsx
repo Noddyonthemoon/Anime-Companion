@@ -91,7 +91,7 @@ export function AnalysisPanel({
   return (
     <aside
       aria-label="Contextual analysis panel"
-      className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4 sticky top-6"
+      className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4 lg:sticky lg:top-6 lg:max-h-[calc(100vh-3rem)] lg:overflow-y-auto"
     >
       <div className="flex items-center justify-between border-b border-slate-100 pb-3">
         <div>

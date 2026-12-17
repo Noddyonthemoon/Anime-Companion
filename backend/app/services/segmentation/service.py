@@ -22,6 +22,7 @@ from app.services.llm import (
     LLMConfigurationError,
     LLMProvider,
     get_llm_provider,
+    sanitize_gemini_error_message,
 )
 from app.services.segmentation.base_grouper import (
     build_base_groups,
@@ -282,7 +283,9 @@ def segment_episode(
         if ep_reload is not None:
             ep_reload.sequence_status = "failed"
             ep_reload.status = "ready"
-            ep_reload.error_message = str(exc)
+            ep_reload.error_message = sanitize_gemini_error_message(
+                str(exc), settings.resolved_gemini_api_key()
+            )
             db.commit()
 
     return get_episode_contexts(db, episode_id)

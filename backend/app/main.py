@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,11 +7,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
 from app.core.config import get_settings
 from app.db.session import init_db
+from app.services.llm import check_gemini_models_availability
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app: FastAPI):
     init_db()
+    settings_fn = app.dependency_overrides.get(get_settings, get_settings)
+    settings = settings_fn()
+    if (
+        settings.llm_provider.strip().lower() == "gemini"
+        and settings.gemini_check_models_on_startup
+        and settings.app_env != "test"
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+        check_gemini_models_availability(
+            api_key=settings.resolved_gemini_api_key(),
+            primary_model=settings.gemini_model,
+            fallback_models=settings.gemini_fallback_model_list,
+        )
     yield
 
 

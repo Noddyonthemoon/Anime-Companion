@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import time
 
 from fastapi.testclient import TestClient
-from google.genai import errors
+from google.genai import errors, types
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -1018,3 +1018,657 @@ def test_segmentation_retry_after_failure_without_reupload(
     utts = client.get(f"/api/episodes/{ep['id']}/utterances").json()["utterances"]
     seq_ids = {s["sequence_id"] for s in retry_body["sequences"]}
     assert all(u["sequence_id"] in seq_ids for u in utts)
+
+
+def test_gemini_400_raises_config_error_no_fallback_and_sanitized_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "AIzaSySecretKeyDoNotLeak1234567890"
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-1",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    class _BadRequestClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.models = self
+
+        def generate_content(self, model: str, **_kwargs):
+            self.calls.append(model)
+            raise errors.APIError(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "message": f"Thinking level MINIMAL is not supported for this model (key={secret_key})",
+                        "status": "INVALID_ARGUMENT",
+                    }
+                },
+            )
+
+    fake = _BadRequestClient()
+    provider = GeminiProvider(
+        api_key=secret_key,
+        model_name="gemini-3.6-flash",
+        fallback_models=["gemini-3.5-flash-lite"],
+        client=fake,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(LLMConfigurationError) as exc_info:
+            provider.generate_contextual_analysis(ctx)
+
+    # No retries and NO cross-model fallback on non-schema 400
+    assert fake.calls == ["gemini-3.6-flash"]
+    assert "Thinking level MINIMAL is not supported" in str(exc_info.value)
+    assert secret_key not in str(exc_info.value)
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "gemini_bad_request" in log_text
+    assert "Thinking level MINIMAL is not supported" in log_text
+    assert secret_key not in log_text
+
+
+def test_gemini_401_403_no_retry_no_fallback(caplog: pytest.LogCaptureFixture) -> None:
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="天気",
+        lemma="天気",
+        reading="てんき",
+        utterance_id="utt-1",
+        utterance_text="いい天気ですね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    for status_code in (401, 403):
+        secret_key = f"AIzaAuthSecret{status_code}XYZ987654"
+
+        class _AuthClient:
+            def __init__(self, code: int) -> None:
+                self.code = code
+                self.calls: list[str] = []
+                self.models = self
+
+            def generate_content(self, model: str, **_kwargs):
+                self.calls.append(model)
+                raise errors.APIError(
+                    self.code,
+                    {"error": {"code": self.code, "message": f"Denied {secret_key}", "status": "PERMISSION_DENIED"}},
+                )
+
+        fake = _AuthClient(status_code)
+        provider = GeminiProvider(
+            api_key=secret_key,
+            model_name="gemini-3.8-flash",
+            fallback_models=["gemini-3.6-flash"],
+            client=fake,
+        )
+        with caplog.at_level(logging.ERROR):
+            with pytest.raises(LLMConfigurationError):
+                provider.generate_contextual_analysis(ctx)
+        assert fake.calls == ["gemini-3.8-flash"]
+        for rec in caplog.records:
+            assert secret_key not in rec.getMessage()
+
+
+def test_gemini_404_marks_unavailable_and_falls_back_once() -> None:
+    from app.services.llm import is_model_unavailable
+
+    core_schema = _make_fake_core_schema(["utt-1"])
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-1",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    class _Model404Client:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.models = self
+
+        def generate_content(self, model: str, **_kwargs):
+            self.calls.append(model)
+            if model == "gemini-2.5-flash":
+                raise errors.APIError(
+                    404,
+                    {"error": {"code": 404, "message": "Model not found", "status": "NOT_FOUND"}},
+                )
+            return SimpleNamespace(
+                parsed=core_schema,
+                text=None,
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=20, total_token_count=30),
+            )
+
+    fake = _Model404Client()
+    provider = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-2.5-flash",
+        fallback_models=["gemini-3.6-flash"],
+        client=fake,
+    )
+    res1 = provider.generate_contextual_analysis(ctx)
+    assert res1.actual_model == "gemini-3.6-flash"
+    assert fake.calls == ["gemini-2.5-flash", "gemini-3.6-flash"]
+    assert is_model_unavailable("gemini-2.5-flash") is not None
+
+    # Second call skips the unavailable primary model immediately
+    res2 = provider.generate_contextual_analysis(ctx)
+    assert res2.actual_model == "gemini-3.6-flash"
+    assert fake.calls == ["gemini-2.5-flash", "gemini-3.6-flash", "gemini-3.6-flash"]
+
+
+def test_gemini_429_transient_rpm_vs_daily_quota() -> None:
+    core_schema = _make_fake_core_schema(["utt-1"])
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-1",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    # Case A: "Quota exceeded for Requests per minute" is transient (RPM), NOT daily -> retries with backoff!
+    class _TransientRpmClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.models = self
+
+        def generate_content(self, model: str, **_kwargs):
+            self.calls.append(model)
+            if len(self.calls) < 3:
+                raise errors.APIError(
+                    429,
+                    {
+                        "error": {
+                            "code": 429,
+                            "message": "Quota exceeded for quota metric 'Requests per minute'",
+                            "status": "RESOURCE_EXHAUSTED",
+                        }
+                    },
+                )
+            return SimpleNamespace(
+                parsed=core_schema,
+                text=None,
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                usage_metadata=SimpleNamespace(prompt_token_count=8, candidates_token_count=12, total_token_count=20),
+            )
+
+    rpm_sleeps: list[float] = []
+    rpm_client = _TransientRpmClient()
+    rpm_provider = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-3.8-flash",
+        fallback_models=["gemini-3.6-flash"],
+        max_transient_attempts=3,
+        client=rpm_client,
+        sleep_fn=rpm_sleeps.append,
+    )
+    rpm_res = rpm_provider.generate_contextual_analysis(ctx)
+    assert rpm_res.actual_model == "gemini-3.8-flash"
+    assert rpm_client.calls == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.8-flash"]
+    assert len(rpm_sleeps) == 2
+
+    clear_gemini_cooldowns()
+
+    # Case B: Daily RPD exhaustion stops immediately (no retries), tries fallback once, raises quota error
+    class _DailyRpdClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.models = self
+
+        def generate_content(self, model: str, **_kwargs):
+            self.calls.append(model)
+            raise errors.APIError(
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "message": "Quota exceeded for RequestsPerDay",
+                        "status": "RESOURCE_EXHAUSTED",
+                    }
+                },
+            )
+
+    daily_sleeps: list[float] = []
+    daily_client = _DailyRpdClient()
+    daily_provider = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-3.8-flash",
+        fallback_models=["gemini-3.6-flash"],
+        client=daily_client,
+        sleep_fn=daily_sleeps.append,
+    )
+    with pytest.raises(LLMQuotaExhaustedError) as daily_exc:
+        daily_provider.generate_contextual_analysis(ctx)
+    assert "midnight Pacific" in str(daily_exc.value)
+    assert daily_client.calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
+    assert daily_sleeps == []
+
+
+def test_gemini_504_bounded_retry_on_same_model() -> None:
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="天気",
+        lemma="天気",
+        reading="てんき",
+        utterance_id="utt-1",
+        utterance_text="いい天気ですね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    class _GatewayTimeoutClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.models = self
+
+        def generate_content(self, model: str, **_kwargs):
+            self.calls.append(model)
+            raise errors.APIError(
+                504,
+                {"error": {"code": 504, "message": "Gateway timeout", "status": "DEADLINE_EXCEEDED"}},
+            )
+
+    fake = _GatewayTimeoutClient()
+    sleeps: list[float] = []
+    provider = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-3.8-flash",
+        fallback_models=["gemini-3.6-flash"],
+        client=fake,
+        sleep_fn=sleeps.append,
+    )
+    with pytest.raises(LLMAnalysisError) as exc_info:
+        provider.generate_contextual_analysis(ctx)
+    assert "504" in str(exc_info.value)
+    assert fake.calls == ["gemini-3.8-flash", "gemini-3.8-flash"]
+    assert len(sleeps) == 1
+
+
+def test_gemini_max_tokens_finish_reason_fails_without_repair_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-1",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    class _MaxTokensClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.models = self
+
+        def generate_content(self, **_kwargs):
+            self.calls += 1
+            return SimpleNamespace(
+                parsed=None,
+                text='{"lemma": "断片',
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)],
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=120,
+                    candidates_token_count=100,
+                    thoughts_token_count=900,
+                    total_token_count=1120,
+                ),
+            )
+
+    fake = _MaxTokensClient()
+    provider = GeminiProvider(api_key="test-key", model_name="gemini-3.8-flash", client=fake)
+
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(LLMAnalysisError) as exc_info:
+            provider.generate_contextual_analysis(ctx)
+
+    # Must fail immediately without retrying at the same low cap
+    assert fake.calls == 1
+    assert "MAX_TOKENS" in str(exc_info.value)
+    logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "finish_reason=MAX_TOKENS" in logs
+    assert "truncated=True" in logs
+    assert "thoughts_tokens=900" in logs
+
+
+def test_gemini_sequence_thinking_level_and_output_caps() -> None:
+    from app.services.llm.base import BaseGroupSummary, SequenceInputItem
+
+    recorded_configs: list[tuple[str, object, int]] = []
+
+    class _CaptureConfigClient:
+        def __init__(self, review_mode: bool = True) -> None:
+            self.review_mode = review_mode
+            self.models = self
+
+        def generate_content(self, model: str, config=None, **_kwargs):
+            recorded_configs.append(
+                (
+                    model,
+                    config.thinking_config.thinking_level,
+                    config.max_output_tokens,
+                )
+            )
+            payload = (
+                json.dumps({"groups": [{"base_group_ids": ["bg_1"], "label": "scene"}]})
+                if self.review_mode
+                else json.dumps(
+                    {
+                        "sequences": [
+                            {
+                                "sequence_id": "seq_1",
+                                "utterance_ids": ["u1"],
+                                "summary": "Summary",
+                                "topic": "Topic",
+                                "participants": None,
+                                "speaker_attribution": "unavailable",
+                                "turn_order": ["turn_1"],
+                                "setting": {"value": None, "evidence": "unknown"},
+                                "tone": ["calm"],
+                                "register": "casual",
+                                "emotional_progression": ["neutral"],
+                                "inferences": [],
+                                "unknowns": ["speaker"],
+                                "confidence": "low",
+                            }
+                        ]
+                    }
+                )
+            )
+            return SimpleNamespace(
+                parsed=None,
+                text=payload,
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=15, total_token_count=25),
+            )
+
+    grp = [BaseGroupSummary(base_group_id="bg_1", utterance_ids=("u1",), preview_text="テスト", gap_before_ms=None)]
+    seq_item = [
+        SequenceInputItem(
+            sequence_id="seq_1",
+            utterance_ids=("u1",),
+            utterances=(("u1", "テスト"),),
+            turn_order=("turn_1",),
+            participants=None,
+            speaker_attribution="unavailable",
+        )
+    ]
+
+    # Model supporting MINIMAL (e.g. gemini-3.6-flash) sends MINIMAL + raised caps (4096 / 8192)
+    prov_min = GeminiProvider(api_key="test-key", model_name="gemini-3.6-flash", client=_CaptureConfigClient(True))
+    prov_min.review_base_groups(grp, "<subtitle_context>...</subtitle_context>")
+    prov_min._client = _CaptureConfigClient(False)
+    prov_min.generate_sequence_contexts_batch(seq_item, "<subtitle_context>...</subtitle_context>")
+
+    # Documented model without MINIMAL support (gemini-3.8-flash) steps up cleanly to lowest supported LOW
+    prov_38 = GeminiProvider(api_key="test-key", model_name="gemini-3.8-flash", client=_CaptureConfigClient(True))
+    prov_38.review_base_groups(grp, "<subtitle_context>...</subtitle_context>")
+    prov_38._client = _CaptureConfigClient(False)
+    prov_38.generate_sequence_contexts_batch(seq_item, "<subtitle_context>...</subtitle_context>")
+
+    assert recorded_configs[0] == ("gemini-3.6-flash", types.ThinkingLevel.MINIMAL, 4096)
+    assert recorded_configs[1] == ("gemini-3.6-flash", types.ThinkingLevel.MINIMAL, 8192)
+    assert recorded_configs[2] == ("gemini-3.8-flash", types.ThinkingLevel.LOW, 4096)
+    assert recorded_configs[3] == ("gemini-3.8-flash", types.ThinkingLevel.LOW, 8192)
+
+
+def test_gemini_schema_400_falls_back_to_plain_json() -> None:
+    core_schema = _make_fake_core_schema(["utt-1"])
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-1",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    class _SchemaRejectClient:
+        def __init__(self) -> None:
+            self.schema_flags: list[bool] = []
+            self.models = self
+
+        def generate_content(self, config=None, **_kwargs):
+            has_schema = getattr(config, "response_schema", None) is not None
+            self.schema_flags.append(has_schema)
+            if has_schema:
+                raise errors.APIError(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": "Invalid JSON response_schema: additionalProperties constraint is unsupported.",
+                            "status": "INVALID_ARGUMENT",
+                        }
+                    },
+                )
+            return SimpleNamespace(
+                parsed=None,
+                text="```json\n" + core_schema.model_dump_json(by_alias=True) + "\n```",
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                usage_metadata=SimpleNamespace(prompt_token_count=20, candidates_token_count=30, total_token_count=50),
+            )
+
+    fake = _SchemaRejectClient()
+    provider = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-3.8-flash",
+        fallback_models=["gemini-3.6-flash"],
+        client=fake,
+    )
+    result = provider.generate_contextual_analysis(ctx)
+    assert fake.schema_flags == [True, False]
+    assert result.actual_model == "gemini-3.8-flash"
+    assert result.payload.lemma == "仕方ない"
+
+
+def test_sequence_generation_success_with_fake_gemini_client(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re as _re
+    import app.services.segmentation.service as seg_svc
+
+    srt_bytes = (FIXTURES_DIR / "synthetic_jp.srt").read_bytes()
+    ep = client.post(
+        "/api/episodes",
+        files={"file": ("fake_seg_ok.srt", srt_bytes, "application/x-subrip")},
+    ).json()
+    assert ep["sequence_status"] == "pending"
+
+    class _SuccessSequenceFakeClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.models = self
+
+        def generate_content(self, model: str, contents: str, config=None, **_kwargs):
+            self.calls.append(model)
+            schema_cls = getattr(config, "response_schema", None)
+            if schema_cls is not None and schema_cls.__name__ == "GeminiSequenceReviewSchema":
+                bg_ids = _re.findall(r"^\[([^\]]+)\]\s+\(", contents, _re.MULTILINE)
+                return SimpleNamespace(
+                    parsed=None,
+                    text=json.dumps({"groups": [{"base_group_ids": [bg_id], "label": None} for bg_id in bg_ids]}),
+                    candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                    usage_metadata=SimpleNamespace(prompt_token_count=30, candidates_token_count=20, total_token_count=50),
+                )
+
+            seq_outputs = []
+            current_seq: dict | None = None
+            for line in contents.splitlines():
+                m_seq = _re.match(
+                    r"^Sequence\s+(\S+)\s+\|\s+speaker_attribution=(\S+)\s+\|\s+participants=.*?\|\s+turn_order=(\[.*\])$",
+                    line.strip(),
+                )
+                if m_seq:
+                    if current_seq is not None:
+                        seq_outputs.append(current_seq)
+                    seq_id = m_seq.group(1)
+                    attr = m_seq.group(2)
+                    turn_order = json.loads(m_seq.group(3).replace("'", '"'))
+                    current_seq = {
+                        "sequence_id": seq_id,
+                        "utterance_ids": [],
+                        "summary": f"Short sequence summary for {seq_id}",
+                        "topic": "Everyday dialogue",
+                        "participants": None,
+                        "speaker_attribution": attr,
+                        "turn_order": turn_order,
+                        "setting": {"value": None, "evidence": "No location explicitly stated in subtitle lines."},
+                        "tone": ["neutral"],
+                        "register": "casual",
+                        "emotional_progression": ["steady"],
+                        "inferences": [],
+                        "unknowns": ["speaker identity"],
+                        "confidence": "low",
+                    }
+                    continue
+                m_utt = _re.match(r"^\s+\[([^\]]+)\]\s+", line)
+                if m_utt and current_seq is not None:
+                    uid = m_utt.group(1)
+                    if not uid.startswith("..."):
+                        current_seq["utterance_ids"].append(uid)
+            if current_seq is not None:
+                seq_outputs.append(current_seq)
+
+            for seq_obj in seq_outputs:
+                seq_obj["inferences"] = [
+                    {
+                        "claim": "Casual spoken line sequence.",
+                        "confidence": "low",
+                        "evidence_utterance_ids": [seq_obj["utterance_ids"][0]],
+                    }
+                ]
+
+            return SimpleNamespace(
+                parsed=None,
+                text=json.dumps({"sequences": seq_outputs}),
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                usage_metadata=SimpleNamespace(prompt_token_count=80, candidates_token_count=90, total_token_count=170),
+            )
+
+    fake = _SuccessSequenceFakeClient()
+    gemini = GeminiProvider(api_key="test-key", model_name="gemini-3.6-flash", client=fake)
+    monkeypatch.setattr(seg_svc, "get_llm_provider", lambda _s: gemini)
+
+    seg_res = client.post(f"/api/episodes/{ep['id']}/segment")
+    assert seg_res.status_code == 200, seg_res.text
+    body = seg_res.json()
+    assert body["status"] == "ready"
+    assert body["sequence_status"] == "ready"
+    assert body["error_message"] is None
+    assert body["sequence_count"] >= 1
+    assert len(fake.calls) >= 2
+
+    utts = client.get(f"/api/episodes/{ep['id']}/utterances").json()["utterances"]
+    seq_ids = {s["sequence_id"] for s in body["sequences"]}
+    assert all(u["sequence_id"] in seq_ids for u in utts)
+
+
+def test_gemini_startup_model_availability_and_cached_health(
+    client: TestClient, test_settings: Settings
+) -> None:
+    from app.core.config import get_settings
+    from app.services.llm import check_gemini_models_availability, is_model_unavailable
+
+    class _FakeModelsClient:
+        def __init__(self, listed: list[str]) -> None:
+            self._listed = listed
+            self.list_calls = 0
+            self.models = self
+
+        def list(self):
+            self.list_calls += 1
+            return [SimpleNamespace(name=name) for name in self._listed]
+
+    fake_ok = _FakeModelsClient(["models/gemini-3.8-flash", "models/gemini-3.6-flash"])
+    avail, detail = check_gemini_models_availability(
+        api_key="test-key",
+        primary_model="gemini-3.8-flash",
+        fallback_models=["gemini-3.6-flash"],
+        client=fake_ok,
+    )
+    assert avail is True
+    assert "reachable" in (detail or "")
+
+    gemini_settings = test_settings.model_copy(
+        update={
+            "llm_provider": "gemini",
+            "gemini_api_key": "test-key",
+            "gemini_model": "gemini-3.8-flash",
+        }
+    )
+    client.app.dependency_overrides[get_settings] = lambda: gemini_settings
+    health_res = client.get("/api/health")
+    assert health_res.status_code == 200
+    assert health_res.json()["llm_model_available"] is True
+    assert fake_ok.list_calls == 1  # /api/health MUST NOT re-call models.list()
+
+    clear_gemini_cooldowns()
+    fake_missing = _FakeModelsClient(["models/gemini-3.6-flash"])
+    avail2, detail2 = check_gemini_models_availability(
+        api_key="test-key",
+        primary_model="gemini-3.8-flash",
+        fallback_models=["gemini-3.6-flash"],
+        client=fake_missing,
+    )
+    assert avail2 is False
+    assert "gemini-3.6-flash" in (detail2 or "")
+    assert is_model_unavailable("gemini-3.8-flash") is not None
+    health_res2 = client.get("/api/health")
+    assert health_res2.json()["llm_model_available"] is False

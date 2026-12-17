@@ -43,7 +43,7 @@ from app.services.llm import (
     get_llm_provider,
 )
 from app.services.llm.base import AnalysisGenerationResult
-from app.services.llm.gemini_provider import is_model_in_cooldown
+from app.services.llm.gemini_provider import is_model_in_cooldown, is_model_unavailable
 
 
 class AnalysisValidationError(ValueError):
@@ -136,10 +136,10 @@ def _candidate_models_for_lookup(provider: LLMProvider, settings: Settings) -> l
     if provider.provider_name == "gemini":
         primary = provider.model_name
         fallbacks = settings.gemini_fallback_model_list
-        # Check primary first; if primary is in cooldown, also allow cached fallback hits.
-        if is_model_in_cooldown(primary) is not None:
+        # Check primary only unless primary is in cooldown or marked unavailable (matches M4-03).
+        if is_model_in_cooldown(primary) is not None or is_model_unavailable(primary) is not None:
             return [primary, *fallbacks]
-        return [primary, *fallbacks]
+        return [primary]
     return [provider.model_name]
 
 

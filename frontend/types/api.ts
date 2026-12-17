@@ -4,6 +4,8 @@ export interface HealthResponse {
   llm_provider: string;
   llm_model: string;
   database_ok: boolean;
+  llm_model_available?: boolean | null;
+  llm_status_detail?: string | null;
 }
 
 export interface EpisodeMetadataGuess {
