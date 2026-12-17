@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class RawSpanRef(BaseModel):
@@ -12,7 +12,7 @@ class RawSpanRef(BaseModel):
 class TokenOut(BaseModel):
     """Lightweight token payload for reading view.
 
-    Note: Does NOT embed dictionary senses (fetched on click in later milestones)
+    Note: Does NOT embed dictionary senses (fetched on click via /api/dictionary/lookup)
     and NEVER includes timestamps or timecodes.
     """
 
@@ -24,14 +24,30 @@ class TokenOut(BaseModel):
     lemma: str
     reading: str | None = None
     pos: str
+    conjugation: str | None = None
     jlpt_level_estimate: str | None = None
+    jlpt_confidence: Literal["low", "medium", "high"] | None = None
+    jlpt_sense_id: str | None = None
     frequency_rank: int | None = None
+    frequency_percentile: float | None = None
+    dictionary_entry_id: str | None = None
     display_start_utf16: int
     display_end_utf16: int
     utterance_start_utf16: int
     utterance_end_utf16: int
     raw_span: RawSpanRef
     alignment: Literal["ok", "unreliable"]
+
+
+class GrammarMatchOut(BaseModel):
+    pattern_id: str
+    pattern: str
+    matched_text: str
+    function: str
+    level_estimate: str
+    confidence: Literal["low", "medium", "high"] = "low"
+    utterance_start_utf16: int
+    utterance_end_utf16: int
 
 
 class CueOffsetMapItem(BaseModel):
@@ -56,6 +72,7 @@ class UtteranceOut(BaseModel):
     assembly_strategy: str
     assembly_version: str
     tokens: list[TokenOut]
+    grammar_matches: list[GrammarMatchOut] = Field(default_factory=list)
 
 
 class EpisodeUtterancesResponse(BaseModel):

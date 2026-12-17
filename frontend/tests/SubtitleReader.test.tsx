@@ -52,10 +52,15 @@ const SYNTHETIC_UTTERANCES: Utterance[] = [
         token_order: 0,
         surface: "今日",
         lemma: "今日",
-        reading: null,
-        pos: "noun_or_stem",
-        jlpt_level_estimate: null,
-        frequency_rank: null,
+        reading: "きょう",
+        pos: "名詞-普通名詞",
+        conjugation: null,
+        jlpt_level_estimate: "N5",
+        jlpt_confidence: "medium",
+        jlpt_sense_id: null,
+        frequency_rank: 97,
+        frequency_percentile: 99.98,
+        dictionary_entry_id: "1579110",
         display_start_utf16: 0,
         display_end_utf16: 2,
         utterance_start_utf16: 0,
@@ -70,10 +75,15 @@ const SYNTHETIC_UTTERANCES: Utterance[] = [
         token_order: 1,
         surface: "仕方ない",
         lemma: "仕方ない",
-        reading: null,
-        pos: "noun_or_stem",
-        jlpt_level_estimate: null,
-        frequency_rank: null,
+        reading: "しかたない",
+        pos: "形容詞-一般",
+        conjugation: "形容詞 / 終止形-一般",
+        jlpt_level_estimate: "N2",
+        jlpt_confidence: "medium",
+        jlpt_sense_id: null,
+        frequency_rank: 1126,
+        frequency_percentile: 99.73,
+        dictionary_entry_id: "1305440",
         display_start_utf16: 3,
         display_end_utf16: 7,
         utterance_start_utf16: 17,
@@ -82,6 +92,7 @@ const SYNTHETIC_UTTERANCES: Utterance[] = [
         alignment: "ok",
       },
     ],
+    grammar_matches: [],
   },
   {
     id: "utt-2",
@@ -103,6 +114,7 @@ const SYNTHETIC_UTTERANCES: Utterance[] = [
     assembly_strategy: "deterministic_v1",
     assembly_version: "v1",
     tokens: [],
+    grammar_matches: [],
   },
 ];
 
@@ -126,6 +138,7 @@ test("test_subtitle_reader_no_timecode_pattern", async () => {
   );
 
   const visibleText = stripHtml(html);
+  const canonicalText = stripHtml(html.replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, ""));
   const lines = visibleText
     .split("\n")
     .map((line) => line.trim())
@@ -142,8 +155,8 @@ test("test_subtitle_reader_no_timecode_pattern", async () => {
     );
   }
 
-  assert(visibleText.includes("今日の天気は"), "Expected subtitle text to render");
-  assert(visibleText.includes("仕方ない"), "Expected token text to render");
+  assert(canonicalText.includes("今日の天気は"), "Expected subtitle text to render");
+  assert(canonicalText.includes("仕方ない"), "Expected token text to render");
   assert(visibleText.includes("2 cues"), "Expected multi-cue indicator without timestamps");
   assert(!visibleText.includes("start_ms"), "Internal timestamp field name leaked");
   assert(!visibleText.includes("end_ms"), "Internal timestamp field name leaked");

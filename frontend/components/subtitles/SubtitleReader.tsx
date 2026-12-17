@@ -1,7 +1,15 @@
 "use client";
 
 import React from "react";
-import type { SelectionTarget, Utterance } from "../../types/api";
+import { DEFAULT_USER_SETTINGS } from "../../lib/difficulty";
+import type {
+  SelectionTarget,
+  UserSettings,
+  UserSettingsUpdate,
+  Utterance,
+} from "../../types/api";
+import { DifficultyLegend } from "./DifficultyLegend";
+import { JlptSettings } from "./JlptSettings";
 import { UtteranceLine } from "./UtteranceLine";
 
 interface SubtitleReaderProps {
@@ -11,6 +19,8 @@ interface SubtitleReaderProps {
   isLoading: boolean;
   error: string | null;
   selectedSelection: SelectionTarget | null;
+  settings?: UserSettings;
+  onUpdateSettings?: (patch: UserSettingsUpdate) => void;
   onSelect: (target: SelectionTarget) => void;
 }
 
@@ -21,18 +31,69 @@ export function SubtitleReader({
   isLoading,
   error,
   selectedSelection,
+  settings = DEFAULT_USER_SETTINGS,
+  onUpdateSettings,
   onSelect,
 }: SubtitleReaderProps) {
+  function handleReaderKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    if (!episodeId || utterances.length === 0) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "SELECT" ||
+        target.tagName === "TEXTAREA")
+    ) {
+      return;
+    }
+
+    const key = event.key;
+    if (key !== "j" && key !== "k" && key !== "ArrowDown" && key !== "ArrowUp") {
+      return;
+    }
+
+    event.preventDefault();
+    const currentIdx = selectedSelection
+      ? utterances.findIndex((u) => u.id === selectedSelection.utterance.id)
+      : -1;
+    const delta = key === "j" || key === "ArrowDown" ? 1 : -1;
+    const nextIdx =
+      currentIdx === -1
+        ? delta > 0
+          ? 0
+          : utterances.length - 1
+        : Math.max(0, Math.min(utterances.length - 1, currentIdx + delta));
+    const nextUtterance = utterances[nextIdx];
+    if (nextUtterance) {
+      onSelect({
+        episodeId,
+        utterance: nextUtterance,
+        selectionType: "utterance",
+        selectedText: nextUtterance.text,
+        startOffsetUtf16: 0,
+        endOffsetUtf16: nextUtterance.text.length,
+      });
+    }
+  }
+
   if (!episodeId) {
     return (
       <section
         aria-label="Subtitle reader"
-        className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center"
+        className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-4"
       >
-        <p className="text-base font-medium text-slate-800">Select or upload an episode</p>
-        <p className="mt-1 text-sm text-slate-500">
-          Subtitles appear here as clean utterances with no timecodes.
-        </p>
+        <div>
+          <p className="text-base font-medium text-slate-800">Select or upload an episode</p>
+          <p className="mt-1 text-sm text-slate-500">
+            Subtitles appear here as clean utterances with no timecodes.
+          </p>
+        </div>
+        <DifficultyLegend
+          learnerLevel={settings.jlpt_level}
+          frequencyThreshold={settings.frequency_suppress_threshold}
+        />
       </section>
     );
   }
@@ -75,20 +136,33 @@ export function SubtitleReader({
   }
 
   return (
-    <section aria-label="Subtitle reader" className="space-y-3">
+    <section
+      aria-label="Subtitle reader"
+      onKeyDown={handleReaderKeyDown}
+      className="space-y-3"
+    >
       <div className="flex items-center justify-between px-1">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
             {episodeTitle || "Episode Reader"}
           </h2>
           <p className="text-xs text-slate-500">
-            Click a word or an entire utterance line to inspect it on the right.
+            Click a word, grammar pattern, or utterance · ArrowLeft/Right moves between tokens · j/k moves between lines.
           </p>
         </div>
         <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600">
           {utterances.length} utterances
         </span>
       </div>
+
+      {onUpdateSettings && (
+        <JlptSettings settings={settings} onChange={onUpdateSettings} />
+      )}
+
+      <DifficultyLegend
+        learnerLevel={settings.jlpt_level}
+        frequencyThreshold={settings.frequency_suppress_threshold}
+      />
 
       <div className="space-y-2.5">
         {utterances.map((utt) => (
@@ -102,6 +176,12 @@ export function SubtitleReader({
                 ? (selectedSelection.token?.id ?? null)
                 : null
             }
+            selectedGrammarPatternId={
+              selectedSelection?.utterance.id === utt.id
+                ? (selectedSelection.grammarMatch?.pattern_id ?? null)
+                : null
+            }
+            settings={settings}
             onSelect={onSelect}
           />
         ))}

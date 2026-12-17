@@ -1,11 +1,14 @@
 import type {
   AnalysisRequest,
   AnalysisResponse,
+  DictionaryLookupResponse,
   EncodingPreviewResponse,
   Episode,
   EpisodeUpdate,
   EpisodeUtterancesResponse,
   HealthResponse,
+  UserSettings,
+  UserSettingsUpdate,
 } from "../types/api";
 
 const API_BASE =
@@ -139,4 +142,33 @@ export async function requestAnalysis(payload: AnalysisRequest): Promise<Analysi
     body: JSON.stringify(payload),
   });
   return parseResponse<AnalysisResponse>(res);
+}
+
+export async function lookupDictionary(
+  query: string,
+  reading?: string | null,
+  limit = 10
+): Promise<DictionaryLookupResponse> {
+  const params = new URLSearchParams({ query, limit: String(limit) });
+  if (reading) {
+    params.set("reading", reading);
+  }
+  const res = await fetch(`${API_BASE}/api/dictionary/lookup?${params.toString()}`, {
+    cache: "no-store",
+  });
+  return parseResponse<DictionaryLookupResponse>(res);
+}
+
+export async function fetchSettings(): Promise<UserSettings> {
+  const res = await fetch(`${API_BASE}/api/settings`, { cache: "no-store" });
+  return parseResponse<UserSettings>(res);
+}
+
+export async function updateSettings(payload: UserSettingsUpdate): Promise<UserSettings> {
+  const res = await fetch(`${API_BASE}/api/settings`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<UserSettings>(res);
 }

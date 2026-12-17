@@ -102,6 +102,7 @@ class Utterance(Base):
     assembly_strategy: Mapped[str] = mapped_column(String(32), nullable=False, default="deterministic_v1")
     assembly_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
     sequence_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    grammar_matches: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
 
     episode: Mapped["Episode"] = relationship(back_populates="utterances")
     tokens: Mapped[list["TokenAnnotation"]] = relationship(

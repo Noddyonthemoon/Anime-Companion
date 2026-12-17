@@ -48,6 +48,16 @@ def init_db(engine: Engine | None = None) -> None:
     _ensure_storage_dirs()
     target = engine or _engine
     Base.metadata.create_all(bind=target)
+    if target.dialect.name == "sqlite":
+        with target.begin() as conn:
+            cols = {
+                row[1]
+                for row in conn.exec_driver_sql("PRAGMA table_info(utterances)").fetchall()
+            }
+            if cols and "grammar_matches" not in cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE utterances ADD COLUMN grammar_matches JSON NOT NULL DEFAULT '[]'"
+                )
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -22,11 +22,16 @@ from app.schemas.episode import (
 from app.schemas.utterance import (
     CueOffsetMapItem,
     EpisodeUtterancesResponse,
+    GrammarMatchOut,
     RawSpanRef,
     TokenOut,
     UtteranceOut,
 )
-from app.services.japanese_nlp.m1_basic_tokenizer import M1BasicTokenizer
+from app.services.dictionary import get_dictionary_service
+from app.services.frequency import get_frequency_service
+from app.services.grammar_patterns import UtteranceTokenInput, get_grammar_detector
+from app.services.japanese_nlp.sudachi_tokenizer import get_sudachi_tokenizer
+from app.services.jlpt import get_jlpt_service
 from app.services.subtitles.encoding import (
     EncodingResult,
     SubtitleEncodingError,
@@ -194,7 +199,12 @@ def create_episode_from_upload(
     stored_path = upload_dir / f"{episode_id}.{subtitle_format}"
     checksum = hashlib.sha256(raw_bytes).hexdigest()
 
-    tokenizer = M1BasicTokenizer()
+    tokenizer = get_sudachi_tokenizer()
+    jlpt_svc = get_jlpt_service(settings.resolved_jlpt_json_dir())
+    freq_svc = get_frequency_service(settings.resolved_frequency_csv_path())
+    dict_svc = get_dictionary_service(settings.resolved_jmdict_path())
+    grammar_detector = get_grammar_detector(jlpt_svc)
+    dataset_version = f"{jlpt_svc.dataset_version}+{freq_svc.dataset_version}"
 
     try:
         stored_path.write_bytes(raw_bytes)
@@ -274,6 +284,7 @@ def create_episode_from_upload(
             )
             utterance_records.append(utt_rec)
 
+            utt_token_inputs: list[UtteranceTokenInput] = []
             for offset_entry in utt.cue_offset_map:
                 cue_rec = cue_by_id[offset_entry.cue_id]
                 cue_to_utterance.append((cue_rec, utt_id))
@@ -284,6 +295,44 @@ def create_episode_from_upload(
                         tok.display_start_utf16,
                         tok.display_end_utf16,
                     )
+                    utt_start = offset_entry.utterance_start + tok.display_start_utf16
+                    utt_end = offset_entry.utterance_start + tok.display_end_utf16
+
+                    if tok.pos in {"punctuation", "symbol"}:
+                        jlpt_level: str | None = None
+                        jlpt_conf: str | None = None
+                        jlpt_sense_id: str | None = None
+                        freq_rank: int | None = None
+                        freq_pct: float | None = None
+                        dict_entry_id: str | None = None
+                    else:
+                        jlpt_res = jlpt_svc.lookup_vocab(
+                            tok.lemma, reading=tok.reading, surface=tok.surface
+                        )
+                        jlpt_level = jlpt_res.level
+                        jlpt_conf = jlpt_res.confidence
+                        jlpt_sense_id = jlpt_res.sense_id
+
+                        freq_res = freq_svc.lookup(
+                            tok.lemma, reading=tok.reading, surface=tok.surface
+                        )
+                        freq_rank = freq_res.rank if freq_res is not None else None
+                        freq_pct = freq_res.percentile if freq_res is not None else None
+
+                        dict_entry_id = dict_svc.find_primary_entry_id(
+                            tok.lemma, reading=tok.reading, surface=tok.surface
+                        )
+
+                    utt_token_inputs.append(
+                        UtteranceTokenInput(
+                            surface=tok.surface,
+                            lemma=tok.lemma,
+                            reading=tok.reading,
+                            pos=tok.pos,
+                            utterance_start_utf16=utt_start,
+                            utterance_end_utf16=utt_end,
+                        )
+                    )
                     token_records.append(
                         TokenAnnotation(
                             id=str(uuid.uuid4()),
@@ -292,8 +341,8 @@ def create_episode_from_upload(
                             token_order=tok_idx,
                             display_start_utf16=tok.display_start_utf16,
                             display_end_utf16=tok.display_end_utf16,
-                            utterance_start_utf16=offset_entry.utterance_start + tok.display_start_utf16,
-                            utterance_end_utf16=offset_entry.utterance_start + tok.display_end_utf16,
+                            utterance_start_utf16=utt_start,
+                            utterance_end_utf16=utt_end,
                             raw_span={
                                 "cue_id": cue_rec.id,
                                 "raw_start_utf16": raw_start,
@@ -304,13 +353,32 @@ def create_episode_from_upload(
                             reading=tok.reading,
                             part_of_speech=tok.pos,
                             conjugation=tok.conjugation,
-                            jlpt_level_estimate=None,
-                            frequency_rank=None,
+                            jlpt_level_estimate=jlpt_level,
+                            jlpt_sense_id=jlpt_sense_id,
+                            jlpt_confidence=jlpt_conf,
+                            frequency_rank=freq_rank,
+                            frequency_percentile=freq_pct,
+                            dictionary_entry_id=dict_entry_id,
                             annotation_source=tokenizer.name,
-                            dataset_version=tokenizer.version,
+                            dataset_version=dataset_version,
                             alignment=tok.alignment,
                         )
                     )
+
+            grammar_matches = grammar_detector.detect(utt.text, utt_token_inputs)
+            utt_rec.grammar_matches = [
+                {
+                    "pattern_id": gm.pattern_id,
+                    "pattern": gm.pattern,
+                    "matched_text": gm.matched_text,
+                    "function": gm.function,
+                    "level_estimate": gm.level_estimate,
+                    "confidence": gm.confidence,
+                    "utterance_start_utf16": gm.utterance_start_utf16,
+                    "utterance_end_utf16": gm.utterance_end_utf16,
+                }
+                for gm in grammar_matches
+            ]
 
         db.add_all(utterance_records)
         db.flush()
@@ -403,8 +471,17 @@ def _utterance_to_out(utt: Utterance) -> UtteranceOut:
                 lemma=tok.lemma,
                 reading=tok.reading,
                 pos=tok.part_of_speech,
+                conjugation=tok.conjugation,
                 jlpt_level_estimate=tok.jlpt_level_estimate,
+                jlpt_confidence=(
+                    tok.jlpt_confidence
+                    if tok.jlpt_confidence in {"low", "medium", "high"}
+                    else None
+                ),
+                jlpt_sense_id=tok.jlpt_sense_id,
                 frequency_rank=tok.frequency_rank,
+                frequency_percentile=tok.frequency_percentile,
+                dictionary_entry_id=tok.dictionary_entry_id,
                 display_start_utf16=tok.display_start_utf16,
                 display_end_utf16=tok.display_end_utf16,
                 utterance_start_utf16=tok.utterance_start_utf16,
@@ -413,6 +490,9 @@ def _utterance_to_out(utt: Utterance) -> UtteranceOut:
                 alignment="ok" if tok.alignment == "ok" else "unreliable",
             )
             for tok in sorted_tokens
+        ],
+        grammar_matches=[
+            GrammarMatchOut.model_validate(gm) for gm in (utt.grammar_matches or [])
         ],
     )
 

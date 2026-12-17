@@ -9,17 +9,24 @@ import {
   deleteEpisode,
   fetchEpisodeUtterances,
   fetchHealth,
+  fetchSettings,
   listEpisodes,
+  lookupDictionary,
   requestAnalysis,
   updateEpisodeMetadata,
+  updateSettings,
 } from "../lib/api";
+import { DEFAULT_USER_SETTINGS } from "../lib/difficulty";
 import type {
   AnalysisResponse,
+  DictionaryLookupResponse,
   Episode,
   EpisodeUpdate,
   HealthResponse,
   LearnerLevel,
   SelectionTarget,
+  UserSettings,
+  UserSettingsUpdate,
   Utterance,
 } from "../types/api";
 
@@ -35,13 +42,18 @@ export default function CompanionPage() {
   const [loadingUtterances, setLoadingUtterances] = useState(false);
   const [readerError, setReaderError] = useState<string | null>(null);
 
-  const [learnerLevel, setLearnerLevel] = useState<LearnerLevel>("N3");
+  const [userSettings, setUserSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
   const [selection, setSelection] = useState<SelectionTarget | null>(null);
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
 
+  const [dictionaryResult, setDictionaryResult] = useState<DictionaryLookupResponse | null>(null);
+  const [dictionaryLoading, setDictionaryLoading] = useState(false);
+  const [dictionaryError, setDictionaryError] = useState<string | null>(null);
+
   const activeAnalysisReqId = useRef(0);
+  const activeDictReqId = useRef(0);
 
   const loadEpisodes = useCallback(async () => {
     try {
@@ -64,6 +76,11 @@ export default function CompanionPage() {
       .catch((err) => {
         setHealthError(err instanceof Error ? err.message : "Backend health check failed.");
       });
+    fetchSettings()
+      .then((res) => setUserSettings(res))
+      .catch(() => {
+        // Keep local defaults if backend is offline
+      });
     loadEpisodes();
   }, [loadEpisodes]);
 
@@ -77,6 +94,7 @@ export default function CompanionPage() {
     setReaderError(null);
     setSelection(null);
     setAnalysis(null);
+    setDictionaryResult(null);
 
     fetchEpisodeUtterances(selectedEpisodeId)
       .then((res) => {
@@ -100,6 +118,16 @@ export default function CompanionPage() {
     };
   }, [selectedEpisodeId]);
 
+  const handleUpdateSettings = useCallback(async (patch: UserSettingsUpdate) => {
+    setUserSettings((prev) => ({ ...prev, ...patch }));
+    try {
+      const saved = await updateSettings(patch);
+      setUserSettings(saved);
+    } catch {
+      // Keep optimistic UI state; reading view remains usable
+    }
+  }, []);
+
   const runAnalysisFor = useCallback(
     async (target: SelectionTarget | null) => {
       const reqId = ++activeAnalysisReqId.current;
@@ -116,7 +144,7 @@ export default function CompanionPage() {
                 selected_text: target.selectedText,
                 start_offset_utf16: target.startOffsetUtf16,
                 end_offset_utf16: target.endOffsetUtf16,
-                learner_level: learnerLevel,
+                learner_level: userSettings.jlpt_level,
                 tier: "quick",
               }
             : {
@@ -124,7 +152,7 @@ export default function CompanionPage() {
                 selected_text: "仕方ない",
                 start_offset_utf16: 0,
                 end_offset_utf16: 4,
-                learner_level: learnerLevel,
+                learner_level: userSettings.jlpt_level,
                 tier: "quick",
               }
         );
@@ -141,11 +169,42 @@ export default function CompanionPage() {
         }
       }
     },
-    [learnerLevel]
+    [userSettings.jlpt_level]
   );
+
+  const runDictionaryLookupFor = useCallback(async (target: SelectionTarget) => {
+    if (target.selectionType !== "word") {
+      setDictionaryResult(null);
+      setDictionaryError(null);
+      setDictionaryLoading(false);
+      return;
+    }
+
+    const reqId = ++activeDictReqId.current;
+    setDictionaryLoading(true);
+    setDictionaryError(null);
+
+    const query = target.token?.lemma || target.selectedText;
+    const reading = target.token?.reading ?? null;
+    try {
+      const res = await lookupDictionary(query, reading, 5);
+      if (reqId === activeDictReqId.current) {
+        setDictionaryResult(res);
+      }
+    } catch (err) {
+      if (reqId === activeDictReqId.current) {
+        setDictionaryError(err instanceof Error ? err.message : "Dictionary lookup failed.");
+      }
+    } finally {
+      if (reqId === activeDictReqId.current) {
+        setDictionaryLoading(false);
+      }
+    }
+  }, []);
 
   function handleSelect(target: SelectionTarget) {
     setSelection(target);
+    runDictionaryLookupFor(target);
     runAnalysisFor(target);
   }
 
@@ -181,7 +240,7 @@ export default function CompanionPage() {
               Anime Japanese Learning Companion
             </h1>
             <p className="text-xs text-slate-500">
-              Utterance-focused subtitle reading · Milestone 1
+              Utterance-focused subtitle reading · Milestone 2
             </p>
           </div>
 
@@ -189,8 +248,10 @@ export default function CompanionPage() {
             <label className="flex items-center gap-1.5 text-xs text-slate-600">
               <span>JLPT filter:</span>
               <select
-                value={learnerLevel}
-                onChange={(e) => setLearnerLevel(e.target.value as LearnerLevel)}
+                value={userSettings.jlpt_level}
+                onChange={(e) =>
+                  handleUpdateSettings({ jlpt_level: e.target.value as LearnerLevel })
+                }
                 className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
               >
                 {LEARNER_LEVELS.map((lvl) => (
@@ -239,6 +300,8 @@ export default function CompanionPage() {
               isLoading={loadingUtterances}
               error={readerError}
               selectedSelection={selection}
+              settings={userSettings}
+              onUpdateSettings={handleUpdateSettings}
               onSelect={handleSelect}
             />
           </div>
@@ -246,11 +309,15 @@ export default function CompanionPage() {
           <div className="lg:col-span-5">
             <AnalysisPanel
               health={health}
-              learnerLevel={learnerLevel}
+              learnerLevel={userSettings.jlpt_level}
+              frequencyThreshold={userSettings.frequency_suppress_threshold}
               selection={selection}
               analysis={analysis}
               isLoading={analysisLoading}
               error={analysisError}
+              dictionaryResult={dictionaryResult}
+              dictionaryLoading={dictionaryLoading}
+              dictionaryError={dictionaryError}
               onRunSmokeAnalysis={() => runAnalysisFor(selection)}
             />
           </div>

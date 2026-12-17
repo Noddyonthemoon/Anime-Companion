@@ -18,6 +18,10 @@ class TokenSpan:
     display_end_utf16: int
     alignment: Literal["ok", "unreliable"]
 
+    @property
+    def reading_hiragana(self) -> str | None:
+        return self.reading
+
 
 class TokenizerAdapter(ABC):
     """Interface for Japanese tokenizers (M1 basic segmenter; M2 SudachiPy/fugashi)."""

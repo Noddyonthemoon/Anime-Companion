@@ -28,3 +28,18 @@ lemma-level (`word, reading, meanings, level, examples`), not sense-level.
 `jlpt_level_estimate` is lemma-level with `jlpt_confidence` reflecting
 source reliability (low for grammar, medium for OpenJLPT vocab, null for
 unclassified). Revisit if a sense-level JLPT dataset becomes available.
+
+## M2-01: `SudachiTokenizerAdapter` (`SplitMode.C`) Replacing `M1BasicTokenizer`
+- **Context:** Milestone 2 replaces the M1 script-run tokenizer with full Japanese morphological analysis while keeping `TokenizerAdapter` replaceable and preserving exact UTF-16 span provenance.
+- **Decision:** Implemented `SudachiTokenizerAdapter` using `sudachipy.Dictionary(dict="core").tokenizer(SplitMode.C)`, skipping `空白` whitespace morphemes, normalizing `補助記号` punctuation to `pos="punctuation"` (and other `補助記号` such as emoji to `pos="symbol"`), converting Sudachi katakana `reading_form()` to hiragana, extracting `cType`/`cForm` into `conjugation`, and verifying `slice_utf16(display_text, start_u16, end_u16) == surface` (emitting `alignment="unreliable"` on any mismatch rather than dropping tokens). `M1BasicTokenizer` remains decoupled in `m1_basic_tokenizer.py`.
+- **Consequence:** Conjugated verbs/adjectives resolve cleanly to dictionary lemmas with hiragana readings, while emoji/ZWJ/supplementary-plane UTF-16 provenance remains lossless.
+
+## M2-02: Lazy/Cached In-Memory Local Dictionary & OpenJLPT Schema Normalization
+- **Context:** `jmdict-eng-3.6.2.json` contains 219,524 words (~118 MB), `jiten-anime-frequency.csv` contains 473,731 rows, and OpenJLPT `json/` contains 15 files (`vocab`, `grammar`, `kanji`).
+- **Decision:** Each dataset is loaded lazily once per resolved path and cached in memory (`@lru_cache`). `DictionaryService` indexes kanji and kana headwords to entry indices without copying all 219k entries eagerly; `JLPTService` normalizes OpenJLPT slash variants (`"いい/よい"`), space-separated headwords, and parenthetical notes, indexing N5→N1 so the most foundational level takes precedence on duplicates; `FrequencyService` indexes `(Word, Form)` and `Word` with hiragana normalization and computes `frequency_percentile = round(100.0 * (1.0 - (rank - 1) / max_rank), 4)`.
+- **Consequence:** Zero LLM calls and zero network calls for tokenization, JLPT/frequency tagging, or dictionary lookups; lookup latency is sub-millisecond after first load.
+
+## M2-03: Deterministic Grammar Pattern Detection (`confidence="low"`)
+- **Context:** `architecture.md` §5 Stage 3 and §8 specify deterministic grammar pattern detection on tokenized utterances with honest `confidence="low"` and a separate visual scale from vocabulary difficulty.
+- **Decision:** `GrammarPatternDetector` matches curated multi-token / lemma+POS rules mapped to OpenJLPT N5–N1 grammar patterns against Sudachi-tokenized utterances, storing `grammar_matches` on `Utterance` (with an idempotent SQLite column check in `init_db`) and returning UTF-16 spans in `UtteranceOut.grammar_matches`.
+- **Consequence:** Grammar constructions are clickable independently of individual tokens and never mixed into vocabulary difficulty colours.

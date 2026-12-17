@@ -1,14 +1,27 @@
 "use client";
 
-import React from "react";
+import React, { useRef } from "react";
+import {
+  DEFAULT_USER_SETTINGS,
+  getTokenDisplayAnnotation,
+  shouldShowFurigana,
+} from "../../lib/difficulty";
 import { sliceUtf16 } from "../../lib/utf16";
-import type { SelectionTarget, TokenSpan, Utterance } from "../../types/api";
+import type {
+  GrammarMatch,
+  SelectionTarget,
+  TokenSpan,
+  UserSettings,
+  Utterance,
+} from "../../types/api";
 
 interface UtteranceLineProps {
   episodeId: string;
   utterance: Utterance;
   isSelected: boolean;
   selectedTokenId: string | null;
+  selectedGrammarPatternId?: string | null;
+  settings?: UserSettings;
   onSelect: (target: SelectionTarget) => void;
 }
 
@@ -60,9 +73,13 @@ export function UtteranceLine({
   utterance,
   isSelected,
   selectedTokenId,
+  selectedGrammarPatternId = null,
+  settings = DEFAULT_USER_SETTINGS,
   onSelect,
 }: UtteranceLineProps) {
   const segments = buildSegments(utterance);
+  const tokenButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  tokenButtonRefs.current = [];
 
   function selectWholeUtterance() {
     onSelect({
@@ -92,41 +109,132 @@ export function UtteranceLine({
     });
   }
 
+  function selectGrammar(match: GrammarMatch, event: React.MouseEvent) {
+    event.stopPropagation();
+    onSelect({
+      episodeId,
+      utterance,
+      selectionType: "grammar",
+      selectedText: sliceUtf16(
+        utterance.text,
+        match.utterance_start_utf16,
+        match.utterance_end_utf16
+      ),
+      startOffsetUtf16: match.utterance_start_utf16,
+      endOffsetUtf16: match.utterance_end_utf16,
+      grammarMatch: match,
+    });
+  }
+
+  function handleTokenKeyDown(
+    buttonIndex: number,
+    event: React.KeyboardEvent<HTMLButtonElement>
+  ) {
+    const buttons = tokenButtonRefs.current.filter(
+      (el): el is HTMLButtonElement => el !== null
+    );
+    if (buttons.length === 0) {
+      return;
+    }
+
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      event.stopPropagation();
+      const next = buttons[(buttonIndex + 1) % buttons.length];
+      next?.focus();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      event.stopPropagation();
+      const prev = buttons[(buttonIndex - 1 + buttons.length) % buttons.length];
+      prev?.focus();
+    }
+  }
+
+  let clickableIdx = 0;
+
   return (
     <div
       role="article"
+      tabIndex={0}
       aria-label={`Utterance ${utterance.utterance_order + 1}`}
       onClick={selectWholeUtterance}
-      className={`group rounded-xl border px-4 py-3 transition-colors cursor-pointer ${
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          selectWholeUtterance();
+        }
+      }}
+      className={`group rounded-xl border px-4 py-3 transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
         isSelected
           ? "border-indigo-500 bg-indigo-50/60 shadow-xs"
           : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70"
       }`}
     >
       <div className="flex items-start justify-between gap-3">
-        <div className="flex-1 text-lg leading-relaxed text-slate-900 whitespace-pre-wrap break-words">
+        <div className="flex-1 text-lg leading-loose text-slate-900 whitespace-pre-wrap break-words">
           {segments.map((seg) => {
             if (!seg.token) {
               return <span key={seg.key}>{seg.text}</span>;
             }
             const tok = seg.token;
-            const isTokSelected = tok.id === selectedTokenId;
-            if (tok.pos === "punctuation") {
+            if (tok.pos === "punctuation" || tok.pos === "symbol") {
               return <span key={seg.key}>{seg.text}</span>;
             }
+
+            const isTokSelected = tok.id === selectedTokenId;
+            const annotation = getTokenDisplayAnnotation(tok, settings);
+            const showRuby = shouldShowFurigana(tok, settings.furigana_enabled);
+            const currentIdx = clickableIdx++;
+
             return (
               <button
                 key={seg.key}
+                ref={(el) => {
+                  tokenButtonRefs.current[currentIdx] = el;
+                }}
                 type="button"
                 onClick={(e) => selectToken(tok, e)}
-                className={`inline rounded px-0.5 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                onKeyDown={(e) => handleTokenKeyDown(currentIdx, e)}
+                data-difficulty-category={annotation.category}
+                data-alignment={tok.alignment}
+                title={annotation.ariaLabel}
+                aria-label={annotation.ariaLabel}
+                className={`inline-flex items-baseline gap-0.5 rounded px-0.5 mx-[1px] transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
                   isTokSelected
                     ? "bg-indigo-600 text-white"
-                    : "hover:bg-indigo-100 hover:text-indigo-950"
+                    : annotation.className
                 }`}
-                aria-label={`${tok.surface}`}
               >
-                {seg.text}
+                {showRuby ? (
+                  <ruby>
+                    {seg.text}
+                    <rt
+                      className={`text-[10px] font-normal select-none ${
+                        isTokSelected ? "text-indigo-100" : "text-slate-500"
+                      }`}
+                    >
+                      {tok.reading}
+                    </rt>
+                  </ruby>
+                ) : (
+                  <span>{seg.text}</span>
+                )}
+                {annotation.badgeText && (
+                  <span
+                    aria-hidden="true"
+                    className={`ml-0.5 rounded px-1 text-[9px] font-semibold leading-tight uppercase ${
+                      isTokSelected
+                        ? "bg-indigo-500 text-white"
+                        : annotation.category === "one_above"
+                          ? "bg-amber-200/80 text-amber-950"
+                          : annotation.category === "two_plus_above"
+                            ? "bg-rose-200/80 text-rose-950"
+                            : "bg-slate-200/80 text-slate-700"
+                    }`}
+                  >
+                    {annotation.badgeText}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -143,6 +251,39 @@ export function UtteranceLine({
           </span>
         </div>
       </div>
+
+      {utterance.grammar_matches && utterance.grammar_matches.length > 0 && (
+        <div
+          aria-label="Detected grammar patterns"
+          className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2"
+        >
+          <span className="text-[10px] font-semibold uppercase tracking-wide text-teal-800">
+            Grammar:
+          </span>
+          {utterance.grammar_matches.map((gm) => {
+            const isGrammarSelected =
+              isSelected && selectedGrammarPatternId === gm.pattern_id;
+            return (
+              <button
+                key={`${gm.pattern_id}-${gm.utterance_start_utf16}-${gm.utterance_end_utf16}`}
+                type="button"
+                onClick={(e) => selectGrammar(gm, e)}
+                aria-label={`Grammar pattern ${gm.pattern} (${gm.level_estimate}, ${gm.confidence} confidence): ${gm.function}`}
+                className={`inline-flex items-center gap-1 rounded-full border border-dashed px-2 py-0.5 text-[11px] transition-colors focus:outline-none focus:ring-2 focus:ring-teal-500 ${
+                  isGrammarSelected
+                    ? "border-teal-700 bg-teal-600 text-white"
+                    : "border-teal-500 bg-teal-50/80 text-teal-900 hover:bg-teal-100"
+                }`}
+              >
+                <span className="font-medium">{gm.pattern}</span>
+                <span className="opacity-80">
+                  ({gm.level_estimate} · {gm.confidence})
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     upload_dir: Path = PROJECT_ROOT / "data" / "uploads"
     database_url: str = f"sqlite:///{PROJECT_ROOT / 'data' / 'app.db'}"
 
+    jmdict_path: Path = PROJECT_ROOT / "backend" / "data" / "dictionaries" / "jmdict-eng-3.6.2.json"
+    jlpt_json_dir: Path = PROJECT_ROOT / "backend" / "data" / "jlpt" / "json"
+    frequency_csv_path: Path = PROJECT_ROOT / "backend" / "data" / "frequency" / "jiten-anime-frequency.csv"
+    default_frequency_suppress_threshold: int = 2000
+
     max_upload_bytes: int = 5 * 1024 * 1024
     max_cues_per_episode: int = 5000
     utterance_max_gap_ms: int = 500
@@ -41,6 +46,19 @@ class Settings(BaseSettings):
 
     def resolved_upload_dir(self) -> Path:
         return self.upload_dir if self.upload_dir.is_absolute() else (PROJECT_ROOT / self.upload_dir).resolve()
+
+    def resolved_jmdict_path(self) -> Path:
+        return self.jmdict_path if self.jmdict_path.is_absolute() else (PROJECT_ROOT / self.jmdict_path).resolve()
+
+    def resolved_jlpt_json_dir(self) -> Path:
+        return self.jlpt_json_dir if self.jlpt_json_dir.is_absolute() else (PROJECT_ROOT / self.jlpt_json_dir).resolve()
+
+    def resolved_frequency_csv_path(self) -> Path:
+        return (
+            self.frequency_csv_path
+            if self.frequency_csv_path.is_absolute()
+            else (PROJECT_ROOT / self.frequency_csv_path).resolve()
+        )
 
 
 @lru_cache(maxsize=1)

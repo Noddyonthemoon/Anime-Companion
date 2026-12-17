@@ -1,7 +1,7 @@
 [project]
 name = "anime-companion-backend"
 version = "0.1.0"
-description = "Backend API for Anime Japanese Learning Companion (M0/M1)"
+description = "Backend API for Anime Japanese Learning Companion (M0/M1/M2)"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115.0,<1.0.0",
@@ -11,6 +11,8 @@ dependencies = [
   "sqlalchemy>=2.0.35,<3.0.0",
   "python-multipart>=0.0.12,<1.0.0",
   "charset-normalizer>=3.4.0,<4.0.0",
+  "sudachipy>=0.6.8,<1.0.0",
+  "sudachidict-core>=20240000",
 ]
 
 [project.optional-dependencies]

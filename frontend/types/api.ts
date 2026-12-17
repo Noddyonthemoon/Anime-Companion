@@ -73,14 +73,30 @@ export interface TokenSpan {
   lemma: string;
   reading: string | null;
   pos: string;
+  conjugation: string | null;
   jlpt_level_estimate: string | null;
+  jlpt_confidence: "low" | "medium" | "high" | null;
+  jlpt_sense_id: string | null;
   frequency_rank: number | null;
+  frequency_percentile: number | null;
+  dictionary_entry_id: string | null;
   display_start_utf16: number;
   display_end_utf16: number;
   utterance_start_utf16: number;
   utterance_end_utf16: number;
   raw_span: RawSpanRef;
   alignment: "ok" | "unreliable";
+}
+
+export interface GrammarMatch {
+  pattern_id: string;
+  pattern: string;
+  matched_text: string;
+  function: string;
+  level_estimate: string;
+  confidence: "low" | "medium" | "high";
+  utterance_start_utf16: number;
+  utterance_end_utf16: number;
 }
 
 export interface CueOffsetMapItem {
@@ -104,6 +120,7 @@ export interface Utterance {
   assembly_strategy: string;
   assembly_version: string;
   tokens: TokenSpan[];
+  grammar_matches: GrammarMatch[];
 }
 
 export interface EpisodeUtterancesResponse {
@@ -189,4 +206,44 @@ export interface SelectionTarget {
   startOffsetUtf16: number;
   endOffsetUtf16: number;
   token?: TokenSpan;
+  grammarMatch?: GrammarMatch;
 }
+
+export interface DictionarySense {
+  part_of_speech: string[];
+  glosses: string[];
+  misc: string[];
+  info: string[];
+}
+
+export interface DictionaryEntry {
+  jmdict_id: string;
+  kanji: string[];
+  kana: string[];
+  is_common: boolean;
+  senses: DictionarySense[];
+  jlpt_level_estimate: string | null;
+  jlpt_confidence: "low" | "medium" | "high" | null;
+  frequency_rank: number | null;
+  frequency_percentile: number | null;
+}
+
+export interface DictionaryLookupResponse {
+  query: string;
+  reading: string | null;
+  entries: DictionaryEntry[];
+  attribution: string;
+  licence: string;
+  dataset_version: string;
+}
+
+export interface UserSettings {
+  jlpt_level: LearnerLevel;
+  furigana_enabled: boolean;
+  show_all_annotations: boolean;
+  frequency_suppress_threshold: number;
+  preferred_translation_language: string;
+  companion_mode_default: boolean;
+}
+
+export type UserSettingsUpdate = Partial<UserSettings>;

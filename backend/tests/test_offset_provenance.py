@@ -4,7 +4,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from app.core.utf16 import slice_utf16
-from app.services.japanese_nlp.m1_basic_tokenizer import M1BasicTokenizer
+from app.services.japanese_nlp.sudachi_tokenizer import get_sudachi_tokenizer
 from app.services.subtitles.parser import parse_srt, parse_vtt
 from app.services.subtitles.raw_to_display import (
     map_display_span_to_raw,
@@ -55,7 +55,7 @@ def test_offset_roundtrip_property(chunks: list[str]) -> None:
     raw_text = "".join(chunks)
     transformed = transform_raw_to_display(raw_text)
     map_dict = transformed.to_map_dict()
-    tokenizer = M1BasicTokenizer()
+    tokenizer = get_sudachi_tokenizer()
 
     tokens = tokenizer.tokenize(transformed.display_text)
     for tok in tokens:
@@ -74,7 +74,7 @@ def test_offset_roundtrip_property(chunks: list[str]) -> None:
 
 def test_token_spans_align_in_display_text() -> None:
     """Every token's display_start_utf16/display_end_utf16 slices the exact intended substring."""
-    tokenizer = M1BasicTokenizer()
+    tokenizer = get_sudachi_tokenizer()
 
     for filename, parser_fn in (("synthetic_jp.srt", parse_srt), ("synthetic_jp.vtt", parse_vtt)):
         text = (FIXTURES_DIR / filename).read_text(encoding="utf-8")
