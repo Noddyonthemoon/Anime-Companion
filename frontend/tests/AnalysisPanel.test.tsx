@@ -130,7 +130,7 @@ test("test_quick_tier_shows_go_deeper_and_progressive_disclosure", () => {
   );
 
   expect(htmlQuick).toContain("quick tier");
-  expect(htmlQuick).toContain("Go deeper (alternatives, nuance &amp; 4 examples)");
+  expect(htmlQuick).toContain("Go deeper (alternatives, nuance &amp; up to 2 examples)");
   expect(htmlQuick).toContain("Why Not Alternatives (0)");
   expect(htmlQuick).toContain("Nuance &amp; Pragmatics (casual)");
 
@@ -200,9 +200,120 @@ test("test_show_all_annotations_toggle_makes_zero_fetch_calls", () => {
     );
     expect(html).toContain("Show all annotations");
     expect(calls).toBe(0);
+
+    // JLPT toggle + furigana toggle also make zero fetch calls during render
+    const htmlN2 = renderToStaticMarkup(
+      <JlptSettings
+        settings={{
+          ...DEFAULT_USER_SETTINGS,
+          jlpt_level: "N2",
+          furigana_enabled: false,
+          show_all_annotations: true,
+        }}
+        onChange={() => {}}
+      />
+    );
+    expect(htmlN2).toContain("Furigana: Off");
+    expect(calls).toBe(0);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("test_below_level_single_token_local_gate_no_auto_llm_unless_button", async () => {
+  const { shouldAutoTriggerQuickAnalysis } = await import("../lib/difficulty");
+  const baseToken = {
+    id: "tok-1",
+    utterance_id: "utt-1",
+    surface: "言葉",
+    lemma: "言葉",
+    reading: "ことば",
+    pos: "名詞",
+    conjugation: null,
+    utterance_start_utf16: 0,
+    utterance_end_utf16: 2,
+    token_order: 0,
+    jlpt_level_estimate: "N4",
+    jlpt_confidence: "medium" as const,
+    frequency_rank: 500,
+    frequency_percentile: 99,
+    dictionary_entry_id: "1",
+    alignment: "exact" as const,
+  };
+
+  expect(
+    shouldAutoTriggerQuickAnalysis(
+      {
+        episodeId: "ep-1",
+        utterance: UTTERANCE,
+        selectionType: "word",
+        selectedText: "言葉",
+        startOffsetUtf16: 0,
+        endOffsetUtf16: 2,
+        token: baseToken,
+      },
+      { jlpt_level: "N2", auto_llm_below_level_single_token: false }
+    )
+  ).toBe(false);
+
+  expect(
+    shouldAutoTriggerQuickAnalysis(
+      {
+        episodeId: "ep-1",
+        utterance: UTTERANCE,
+        selectionType: "word",
+        selectedText: "言葉",
+        startOffsetUtf16: 0,
+        endOffsetUtf16: 2,
+        token: baseToken,
+      },
+      { jlpt_level: "N2", auto_llm_below_level_single_token: true }
+    )
+  ).toBe(true);
+
+  expect(
+    shouldAutoTriggerQuickAnalysis(SELECTION, {
+      jlpt_level: "N2",
+      auto_llm_below_level_single_token: false,
+    })
+  ).toBe(true);
+
+  expect(
+    shouldAutoTriggerQuickAnalysis(
+      {
+        episodeId: "ep-1",
+        utterance: UTTERANCE,
+        selectionType: "word",
+        selectedText: "難解",
+        startOffsetUtf16: 0,
+        endOffsetUtf16: 2,
+        token: { ...baseToken, surface: "難解", lemma: "難解", jlpt_level_estimate: "N1" },
+      },
+      { jlpt_level: "N2", auto_llm_below_level_single_token: false }
+    )
+  ).toBe(true);
+
+  const localHtml = renderToStaticMarkup(
+    <AnalysisPanel
+      health={null}
+      learnerLevel="N2"
+      selection={{
+        episodeId: "ep-1",
+        utterance: UTTERANCE,
+        selectionType: "word",
+        selectedText: "言葉",
+        startOffsetUtf16: 0,
+        endOffsetUtf16: 2,
+        token: baseToken,
+      }}
+      analysis={null}
+      isLoading={false}
+      error={null}
+      onRunSmokeAnalysis={() => {}}
+    />
+  );
+  expect(localHtml).toContain("Explain with Gemini");
+  expect(localHtml).toContain("zero LLM quota used");
 });
 
 test("test_rapid_selection_stale_guard_ignores_out_of_order_responses", async () => {

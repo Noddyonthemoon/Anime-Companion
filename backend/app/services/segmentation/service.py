@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 
+from pydantic import ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -37,8 +39,11 @@ from app.services.segmentation.context_generator import (
 from app.services.segmentation.llm_reviewer import (
     ReviewedSequencePlan,
     SegmentationReviewError,
+    fallback_plans_from_base_groups,
     review_base_groups_with_llm,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class SegmentationError(RuntimeError):
@@ -211,7 +216,24 @@ def segment_episode(
             max_gap_ms=settings.sequence_max_gap_ms,
             max_utterances=settings.sequence_max_utterances,
         )
-        reviewed_plans = review_base_groups_with_llm(base_groups, llm)
+        try:
+            reviewed_plans = review_base_groups_with_llm(base_groups, llm)
+        except (
+            SegmentationReviewError,
+            LLMAnalysisError,
+            LLMConfigurationError,
+            ValidationError,
+            ValueError,
+        ) as review_exc:
+            logger.warning(
+                "sequence_review_non_fatal_fallback episode_id=%s base_groups=%d reason=%s",
+                episode_id,
+                len(base_groups),
+                sanitize_gemini_error_message(
+                    str(review_exc), settings.resolved_gemini_api_key()
+                ),
+            )
+            reviewed_plans = fallback_plans_from_base_groups(base_groups)
 
         seq_ids = [str(uuid.uuid4()) for _ in reviewed_plans]
         input_items = [

@@ -10,7 +10,10 @@ from app.services.llm.gemini_provider import (
     GeminiProvider,
     check_gemini_models_availability,
     get_cached_gemini_health,
+    get_last_healthy_model,
+    get_llm_metrics_snapshot,
     is_model_unavailable,
+    record_llm_usage_metric,
     sanitize_gemini_error_message,
 )
 from app.services.llm.mock_provider import MockProvider
@@ -25,6 +28,9 @@ def get_llm_provider(settings: Settings) -> LLMProvider:
             return GeminiProvider(
                 api_key=settings.resolved_gemini_api_key(),
                 model_name=settings.gemini_model,
+                quick_model=settings.gemini_quick_model,
+                deep_model=settings.gemini_deep_model,
+                segmentation_model=settings.gemini_segmentation_model,
                 fallback_models=settings.gemini_fallback_model_list,
                 timeout_ms=settings.gemini_timeout_ms,
                 rpm_cooldown_seconds=settings.gemini_rpm_cooldown_seconds,
@@ -54,7 +60,10 @@ __all__ = [
     "MockProvider",
     "check_gemini_models_availability",
     "get_cached_gemini_health",
+    "get_last_healthy_model",
+    "get_llm_metrics_snapshot",
     "get_llm_provider",
     "is_model_unavailable",
+    "record_llm_usage_metric",
     "sanitize_gemini_error_message",
 ]

@@ -265,6 +265,21 @@ export function AnalysisPanel({
         </div>
       )}
 
+      {selection && !analysis && !isLoading && !error && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+          <p className="text-xs text-slate-600">
+            Local-first card (JMdict + JLPT + anime frequency) loaded with zero LLM quota used.
+          </p>
+          <button
+            type="button"
+            onClick={onRunSmokeAnalysis}
+            className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+          >
+            Explain with Gemini
+          </button>
+        </div>
+      )}
+
       {isLoading && (
         <div
           aria-label="Loading contextual analysis"
@@ -368,7 +383,7 @@ export function AnalysisPanel({
               disabled={isLoading}
               className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
             >
-              {isLoading ? "Loading deep tier..." : "Go deeper (alternatives, nuance & 4 examples)"}
+              {isLoading ? "Loading deep tier..." : "Go deeper (alternatives, nuance & up to 2 examples)"}
             </button>
           )}
 

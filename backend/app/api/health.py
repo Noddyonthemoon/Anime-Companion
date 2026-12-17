@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.schemas.health import HealthResponse
-from app.services.llm import get_cached_gemini_health
+from app.services.llm import get_cached_gemini_health, get_llm_metrics_snapshot
 
 router = APIRouter(tags=["health"])
 
@@ -41,3 +41,18 @@ def health_check(
         llm_model_available=model_available,
         llm_status_detail=status_detail,
     )
+
+
+@router.get("/metrics")
+def llm_metrics(settings: Settings = Depends(get_settings)) -> dict:
+    """In-process sanitized LLM token/cache summary (no API keys or subtitle text)."""
+    return {
+        "llm_provider": settings.llm_provider,
+        "models": {
+            "quick": settings.gemini_quick_model,
+            "deep": settings.gemini_deep_model,
+            "segmentation": settings.gemini_segmentation_model,
+            "fallback": settings.gemini_model,
+        },
+        **get_llm_metrics_snapshot(),
+    }

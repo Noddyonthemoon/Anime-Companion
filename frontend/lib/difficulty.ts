@@ -1,4 +1,4 @@
-import type { LearnerLevel, TokenSpan, UserSettings } from "../types/api";
+import type { LearnerLevel, SelectionTarget, TokenSpan, UserSettings } from "../types/api";
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   jlpt_level: "N3",
@@ -7,6 +7,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   frequency_suppress_threshold: 2000,
   preferred_translation_language: "en",
   companion_mode_default: false,
+  auto_llm_below_level_single_token: false,
 };
 
 const JLPT_NUMERIC_RANK: Record<LearnerLevel, number> = {
@@ -181,4 +182,56 @@ export function getTokenDisplayAnnotation(
       "bg-rose-50 border-b-2 border-rose-600 text-rose-950 hover:bg-rose-100",
     ariaLabel: `${levelLabel} vocabulary, 2+ levels above ${settings.jlpt_level}: ${token.surface}${readingNote}`,
   };
+}
+
+const SINGLE_TOKEN_CONFUSABLE_LEMMAS = new Set<string>([
+  "仕方ない",
+  "しかたない",
+  "しょうがない",
+  "つもり",
+  "はず",
+  "べき",
+  "らしい",
+  "みたい",
+  "みたいだ",
+]);
+
+export function shouldAutoTriggerQuickAnalysis(
+  target: SelectionTarget,
+  settings: Pick<UserSettings, "jlpt_level" | "auto_llm_below_level_single_token">
+): boolean {
+  if (settings.auto_llm_below_level_single_token) {
+    return true;
+  }
+  if (target.selectionType !== "word") {
+    return true;
+  }
+  const token = target.token;
+  if (!token) {
+    return true;
+  }
+
+  // Overlap with detected grammar pattern -> auto-explain
+  const matches = target.utterance.grammar_matches ?? [];
+  if (
+    matches.some(
+      (gm) =>
+        gm.utterance_end_utf16 > target.startOffsetUtf16 &&
+        gm.utterance_start_utf16 < target.endOffsetUtf16
+    )
+  ) {
+    return true;
+  }
+
+  if (SINGLE_TOKEN_CONFUSABLE_LEMMAS.has(token.lemma) || SINGLE_TOKEN_CONFUSABLE_LEMMAS.has(token.surface)) {
+    return true;
+  }
+
+  const tokenRank = parseJlptRank(token.jlpt_level_estimate);
+  if (tokenRank === null) {
+    return true;
+  }
+  const learnerRank = JLPT_NUMERIC_RANK[settings.jlpt_level] ?? 3;
+  // Above learner level -> auto-explain; at/below learner level -> local-first card until user clicks button
+  return learnerRank - tokenRank >= 1;
 }

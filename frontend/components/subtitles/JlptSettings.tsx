@@ -69,6 +69,16 @@ export function JlptSettings({ settings, onChange }: JlptSettingsProps) {
         <span>Show all annotations</span>
       </label>
 
+      <label className="flex items-center gap-1.5 cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.auto_llm_below_level_single_token)}
+          onChange={(e) => onChange({ auto_llm_below_level_single_token: e.target.checked })}
+          className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+        />
+        <span>Auto-explain easy words</span>
+      </label>
+
       <label className="flex items-center gap-1.5">
         <span className="text-slate-600">Common speech top-N:</span>
         <input

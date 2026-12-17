@@ -21,7 +21,7 @@ import {
   updateEpisodeMetadata,
   updateSettings,
 } from "../lib/api";
-import { DEFAULT_USER_SETTINGS } from "../lib/difficulty";
+import { DEFAULT_USER_SETTINGS, shouldAutoTriggerQuickAnalysis } from "../lib/difficulty";
 import type {
   AnalysisResponse,
   DictionaryLookupResponse,
@@ -325,7 +325,15 @@ export default function CompanionPage() {
       }
     }
     runDictionaryLookupFor(target);
-    runAnalysisFor(target, "quick");
+    if (shouldAutoTriggerQuickAnalysis(target, userSettings)) {
+      runAnalysisFor(target, "quick");
+    } else {
+      activeAnalysisAbort.current?.abort();
+      activeAnalysisReqId.current += 1;
+      setAnalysis(null);
+      setAnalysisError(null);
+      setAnalysisLoading(false);
+    }
   }
 
   function handleSelectSequence(index: number) {

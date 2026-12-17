@@ -85,6 +85,19 @@ SEED_CONFUSABLES: tuple[dict, ...] = (
         "confidence": "high",
     },
     {
+        "canonical_form": "たら / ば / と / なら",
+        "aliases": ["たら", "ば", "と", "なら"],
+        "confusable_with": [
+            "〜たら (one-off / completed conditional: if/when)",
+            "〜ば (hypothetical general conditional)",
+            "〜と (automatic/natural consequence)",
+            "〜なら (contextual supposition: if it's the case that)",
+        ],
+        "notes": "〜たら fits specific events and completed prerequisites; 〜ば highlights general conditions; 〜と states inevitable outcomes; 〜なら responds to context or someone's statement.",
+        "level_estimate": "N4",
+        "confidence": "high",
+    },
+    {
         "canonical_form": "しか / だけ / ばかり",
         "aliases": ["しか", "だけ", "ばかり", "ばっかり"],
         "confusable_with": [
@@ -173,8 +186,28 @@ def seed_confusables(db: Session) -> None:
                 db.rollback()
 
 
+_FUNCTION_WORD_CANONICALS: dict[str, tuple[str, ...]] = {
+    "から / ので / ため": ("助詞", "接続詞"),
+    "は vs が": ("助詞",),
+    "ても / たって": ("助詞", "助動詞"),
+    "しか / だけ / ばかり": ("助詞",),
+    "たら / ば / と / なら": ("助動詞", "助詞"),
+}
+
+_EXCLUDED_COMPOUND_TEXTS: frozenset[str] = frozenset(
+    {"それから", "これから", "あれから", "どれから", "だから", "ですから", "そのため"}
+)
+
+
+@dataclass(frozen=True)
+class ConfusableTokenInfo:
+    surface: str
+    lemma: str
+    pos: str
+
+
 class ConfusablesService:
-    """Matches selected text or lemmas against curated ConfusableEntry rows."""
+    """Matches selected text or whole-token lemmas/POS against curated ConfusableEntry rows."""
 
     def __init__(self, entries: list[ConfusableEntry]) -> None:
         self._entries = [
@@ -194,25 +227,75 @@ class ConfusablesService:
         selected_text: str,
         token_lemmas: list[str] | None = None,
         selection_type: str = "word",
+        span_tokens: list[ConfusableTokenInfo] | None = None,
     ) -> ConfusableMatch | None:
-        clean = selected_text.strip()
-        if not clean:
+        raw_clean = selected_text.strip()
+        if not raw_clean:
             return None
-        lemmas = [l.strip() for l in (token_lemmas or []) if l and l.strip()]
+        clean = raw_clean.lstrip("〜~")
+        if clean in _EXCLUDED_COMPOUND_TEXTS:
+            return None
 
-        # Exact alias/canonical match first (prefer longest alias)
+        tokens = list(span_tokens or ())
+        if tokens and "".join(t.surface for t in tokens) in _EXCLUDED_COMPOUND_TEXTS:
+            return None
+        lemmas = [l.strip() for l in (token_lemmas or [t.lemma for t in tokens]) if l and l.strip()]
+        if lemmas == ["それ", "から"] or lemmas == ["これ", "から"] or lemmas == ["あれ", "から"]:
+            return None
+
+        # Exact whole-expression or boundary-verified token match only (no arbitrary substring leaks)
         best: tuple[int, ConfusableMatch] | None = None
         for entry in self._entries:
+            required_pos = _FUNCTION_WORD_CANONICALS.get(entry.canonical_form)
             candidates = (entry.canonical_form, *entry.aliases)
             for alias in candidates:
-                if clean == alias or alias in lemmas:
-                    score = len(alias) + 100
-                    if best is None or score > best[0]:
-                        best = (score, entry)
-                elif selection_type in {"phrase", "grammar"} and len(alias) >= 2 and alias in clean:
-                    score = len(alias)
-                    if best is None or score > best[0]:
-                        best = (score, entry)
+                matched_score: int | None = None
+
+                # Whole selected text equals the construction/alias
+                if clean == alias:
+                    if required_pos and tokens:
+                        # Single noun homograph (e.g. noun たら 'washbasin') must NOT match conditional/particle
+                        if any(
+                            t.pos.startswith(required_pos)
+                            or (
+                                entry.canonical_form == "から / ので / ため"
+                                and alias in {"ため", "ために"}
+                                and t.pos.startswith("名詞")
+                            )
+                            for t in tokens
+                        ):
+                            matched_score = len(alias) + 100
+                    else:
+                        matched_score = len(alias) + 100
+
+                # Single-token exact lemma match when selected span IS that single token (or conjugated form like ちゃった -> ちゃう)
+                elif selection_type in {"word", "grammar"} and len(tokens) == 1:
+                    tok = tokens[0]
+                    if tok.surface == alias or tok.lemma == alias or (alias == "たら" and tok.surface in {"たら", "だら"} and tok.pos.startswith("助動詞")):
+                        if not required_pos or tok.pos.startswith(required_pos) or (
+                            entry.canonical_form == "から / ので / ため"
+                            and alias in {"ため", "ために"}
+                            and tok.pos.startswith("名詞")
+                        ):
+                            matched_score = len(alias) + 95
+                elif selection_type in {"word", "grammar"} and not tokens and len(lemmas) == 1 and alias == lemmas[0]:
+                    matched_score = len(alias) + 90
+
+                # Multi-token grammar/phrase boundary match (only >= 3 char multi-morpheme aliases, or conditional verb+たら)
+                elif selection_type in {"phrase", "grammar"}:
+                    if entry.canonical_form == "たら / ば / と / なら" and tokens:
+                        if any(
+                            t.surface in {"たら", "だら"} and t.pos.startswith("助動詞")
+                            for t in tokens
+                        ) and any(
+                            t.pos.startswith(("動詞", "形容詞", "助動詞")) for t in tokens[:-1]
+                        ):
+                            matched_score = len(alias) + 80
+                    elif len(alias) >= 3 and (clean == alias or clean.endswith(alias)):
+                        matched_score = len(alias) + 50
+
+                if matched_score is not None and (best is None or matched_score > best[0]):
+                    best = (matched_score, entry)
         return best[1] if best is not None else None
 
 

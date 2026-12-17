@@ -134,7 +134,7 @@ def test_first_uncached_selection_produces_quick_analysis(client: TestClient) ->
     assert body["contextual_meaning"]
     assert body["natural_translation"]
     assert body["why_this_expression"]
-    assert 1 <= len(body["examples"]) <= 2
+    assert body["examples"] == []
     assert body["overlay"]["learner_level"] == "N3"
 
 
@@ -195,7 +195,7 @@ def test_go_deeper_creates_separate_deep_cache_and_preserves_quick(
     assert quick_res.status_code == 200
     quick = quick_res.json()
     assert quick["tier"] == "quick"
-    assert len(quick["examples"]) == 2
+    assert quick["examples"] == []
     assert quick["why_not_alternatives"] == []
 
     deep_res = client.post(
@@ -207,7 +207,7 @@ def test_go_deeper_creates_separate_deep_cache_and_preserves_quick(
     assert deep["tier"] == "deep"
     assert deep["id"] != quick["id"]
     assert deep["cached"] is False
-    assert len(deep["examples"]) == 4
+    assert len(deep["examples"]) == 2
     # 仕方ない matches seeded ConfusableEntry
     assert deep["matched_confusable_canonical"] == "仕方ない"
     assert len(deep["why_not_alternatives"]) >= 1
@@ -332,7 +332,7 @@ def test_context_assembly_budget_trims_neighbours_dict_examples_and_fails_on_cor
         sequence_register="casual",
         dictionary_senses=["sense one " + ("x" * 160), "sense two " + ("y" * 160), "sense three " + ("z" * 160)],
         confusable=None,
-        max_prompt_tokens=620,
+        max_prompt_tokens=480,
     )
     assert len(ctx.neighbour_utterances) == 0
     assert len(ctx.dictionary_senses) < 3
@@ -498,7 +498,7 @@ def test_concurrent_duplicate_requests_coalesced_to_single_llm_call(
 
 
 def test_gemini_provider_parsed_and_text_paths() -> None:
-    core_schema = _make_fake_core_schema(["utt-1"])
+    core_schema = _make_fake_core_schema(["u0"])
     ctx = build_analysis_prompt_context(
         tier="quick",
         selection_type="word",
@@ -530,6 +530,7 @@ def test_gemini_provider_parsed_and_text_paths() -> None:
     res1 = p1.generate_contextual_analysis(ctx)
     assert res1.actual_model == "gemini-3.8-flash"
     assert res1.payload.lemma == "仕方ない"
+    assert res1.payload.nuance.evidence_utterance_ids == ["utt-1"]
 
     class _TextOnlyClient:
         def __init__(self) -> None:
@@ -546,6 +547,7 @@ def test_gemini_provider_parsed_and_text_paths() -> None:
     res2 = p2.generate_contextual_analysis(ctx)
     assert res2.actual_model == "gemini-3.8-flash"
     assert res2.payload.natural_translation == "It can't be helped."
+    assert res2.payload.nuance.evidence_utterance_ids == ["utt-1"]
 
 
 def test_gemini_provider_retry_backoff_and_fallback_actual_model_cached(
@@ -554,7 +556,7 @@ def test_gemini_provider_retry_backoff_and_fallback_actual_model_cached(
     ep_id, utts = _upload_sample_episode(client)
     first_utt = utts[0]
     tok = next(t for t in first_utt["tokens"] if t["surface"] == "天気")
-    core_schema = _make_fake_core_schema([first_utt["id"]])
+    core_schema = _make_fake_core_schema(["u0"])
 
     class _FakeResp:
         def __init__(self, retry_after: str | None = None) -> None:
@@ -950,10 +952,15 @@ def test_segmentation_handles_503_504_gracefully(
     assert body["sequence_count"] == 0
     assert body["sequences"] == []
     assert "503" in (body["error_message"] or "")
-    # Strictly max 2 attempts total on primary only (NO fallback on 503/504)
-    assert fake_client.calls == ["gemini-3.8-flash", "gemini-3.8-flash"]
+    # Review is non-fatal (2 bounded 503 attempts -> falls back to base groups), then batch runs 2 bounded 503 attempts on primary only (NO cross-model fallback on 503/504)
+    assert fake_client.calls == [
+        "gemini-3.8-flash",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash",
+    ]
     assert all(str(lvl).endswith("LOW") for lvl in fake_client.thinking_levels)
-    assert len(sleeps) == 1
+    assert len(sleeps) == 2
 
     # Episode, utterances, and M2 NLP remain intact and readable
     utt_res = client.get(f"/api/episodes/{ep['id']}/utterances")
@@ -1131,7 +1138,7 @@ def test_gemini_401_403_no_retry_no_fallback(caplog: pytest.LogCaptureFixture) -
 def test_gemini_404_marks_unavailable_and_falls_back_once() -> None:
     from app.services.llm import is_model_unavailable
 
-    core_schema = _make_fake_core_schema(["utt-1"])
+    core_schema = _make_fake_core_schema(["u0"])
     ctx = build_analysis_prompt_context(
         tier="quick",
         selection_type="word",
@@ -1186,7 +1193,7 @@ def test_gemini_404_marks_unavailable_and_falls_back_once() -> None:
 
 
 def test_gemini_429_transient_rpm_vs_daily_quota() -> None:
-    core_schema = _make_fake_core_schema(["utt-1"])
+    core_schema = _make_fake_core_schema(["u0"])
     ctx = build_analysis_prompt_context(
         tier="quick",
         selection_type="word",
@@ -1443,7 +1450,7 @@ def test_gemini_sequence_thinking_level_and_output_caps() -> None:
         )
     ]
 
-    # Model supporting MINIMAL (e.g. gemini-3.6-flash) sends MINIMAL + raised caps (4096 / 8192)
+    # Model supporting MINIMAL (e.g. gemini-3.6-flash) sends MINIMAL + compact caps (1024 / 3072)
     prov_min = GeminiProvider(api_key="test-key", model_name="gemini-3.6-flash", client=_CaptureConfigClient(True))
     prov_min.review_base_groups(grp, "<subtitle_context>...</subtitle_context>")
     prov_min._client = _CaptureConfigClient(False)
@@ -1455,14 +1462,14 @@ def test_gemini_sequence_thinking_level_and_output_caps() -> None:
     prov_38._client = _CaptureConfigClient(False)
     prov_38.generate_sequence_contexts_batch(seq_item, "<subtitle_context>...</subtitle_context>")
 
-    assert recorded_configs[0] == ("gemini-3.6-flash", types.ThinkingLevel.MINIMAL, 4096)
-    assert recorded_configs[1] == ("gemini-3.6-flash", types.ThinkingLevel.MINIMAL, 8192)
-    assert recorded_configs[2] == ("gemini-3.8-flash", types.ThinkingLevel.LOW, 4096)
-    assert recorded_configs[3] == ("gemini-3.8-flash", types.ThinkingLevel.LOW, 8192)
+    assert recorded_configs[0] == ("gemini-3.6-flash", types.ThinkingLevel.MINIMAL, 1024)
+    assert recorded_configs[1] == ("gemini-3.6-flash", types.ThinkingLevel.MINIMAL, 3072)
+    assert recorded_configs[2] == ("gemini-3.8-flash", types.ThinkingLevel.LOW, 1024)
+    assert recorded_configs[3] == ("gemini-3.8-flash", types.ThinkingLevel.LOW, 3072)
 
 
 def test_gemini_schema_400_falls_back_to_plain_json() -> None:
-    core_schema = _make_fake_core_schema(["utt-1"])
+    core_schema = _make_fake_core_schema(["u0"])
     ctx = build_analysis_prompt_context(
         tier="quick",
         selection_type="word",
@@ -1651,6 +1658,7 @@ def test_gemini_startup_model_availability_and_cached_health(
             "llm_provider": "gemini",
             "gemini_api_key": "test-key",
             "gemini_model": "gemini-3.8-flash",
+            "gemini_quick_model": "gemini-3.8-flash",
         }
     )
     client.app.dependency_overrides[get_settings] = lambda: gemini_settings
@@ -1672,3 +1680,547 @@ def test_gemini_startup_model_availability_and_cached_health(
     assert is_model_unavailable("gemini-3.8-flash") is not None
     health_res2 = client.get("/api/health")
     assert health_res2.json()["llm_model_available"] is False
+
+
+def test_sequence_review_uses_ordinals_and_maps_back() -> None:
+    import re as _re
+    from app.models.episode import Utterance
+    from app.services.segmentation.base_grouper import BaseGroup
+    from app.services.segmentation.llm_reviewer import review_base_groups_with_llm
+
+    uid0 = "11111111-1111-4111-8111-111111111111"
+    uid1 = "22222222-2222-4222-8222-222222222222"
+    uid2 = "33333333-3333-4333-8333-333333333333"
+
+    base_groups = [
+        BaseGroup(
+            base_group_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            utterances=(Utterance(id=uid0, episode_id="ep-1", utterance_order=0, cue_ids=[], text="おはよう", start_cue_id="c0", end_cue_id="c0", cue_offset_map=[]),),
+            gap_before_ms=None,
+            speaker_labels=(None,),
+        ),
+        BaseGroup(
+            base_group_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            utterances=(Utterance(id=uid1, episode_id="ep-1", utterance_order=1, cue_ids=[], text="元気？", start_cue_id="c1", end_cue_id="c1", cue_offset_map=[]),),
+            gap_before_ms=900,
+            speaker_labels=(None,),
+        ),
+        BaseGroup(
+            base_group_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            utterances=(Utterance(id=uid2, episode_id="ep-1", utterance_order=2, cue_ids=[], text="学校へ行こう", start_cue_id="c2", end_cue_id="c2", cue_offset_map=[]),),
+            gap_before_ms=6000,
+            speaker_labels=(None,),
+        ),
+    ]
+
+    captured: list[str] = []
+
+    class _OrdinalReviewProvider(MockProvider):
+        def review_base_groups(self, groups, prompt_text, repair_instruction=None):
+            captured.append(prompt_text)
+            payload = json.dumps(
+                {
+                    "merges": [{"start": 0, "end": 1, "label": "Greeting"}],
+                    "group_labels": [{"index": 2, "label": "Departure"}],
+                }
+            )
+            from app.services.llm.base import LLMUsageStats
+            return payload, LLMUsageStats()
+
+    plans = review_base_groups_with_llm(base_groups, _OrdinalReviewProvider())
+    assert len(captured) == 1
+    uuid_re = _re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", _re.I)
+    assert not uuid_re.search(captured[0])
+    assert "[0]" in captured[0] and "[1]" in captured[0] and "[2]" in captured[0]
+
+    assert len(plans) == 2
+    assert [u.id for u in plans[0].utterances] == [uid0, uid1]
+    assert plans[0].suggested_label == "Greeting"
+    assert [u.id for u in plans[1].utterances] == [uid2]
+    assert plans[1].suggested_label == "Departure"
+
+
+def test_sequence_review_failure_is_non_fatal_and_falls_back_to_base_groups(
+    client: TestClient, db_session: Session, test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.services.segmentation.service as seg_svc
+
+    srt_bytes = (FIXTURES_DIR / "synthetic_jp.srt").read_bytes()
+    ep = client.post(
+        "/api/episodes",
+        files={"file": ("review_fallback.srt", srt_bytes, "application/x-subrip")},
+    ).json()
+
+    class _ReviewBrokenButBatchHealthyProvider(MockProvider):
+        def review_base_groups(self, groups, prompt_text, repair_instruction=None):
+            raise LLMAnalysisError("Simulated review failure (400 / broken JSON)")
+
+    monkeypatch.setattr(seg_svc, "get_llm_provider", lambda _s: _ReviewBrokenButBatchHealthyProvider())
+    seg_res = client.post(f"/api/episodes/{ep['id']}/segment")
+    assert seg_res.status_code == 200, seg_res.text
+    body = seg_res.json()
+    assert body["sequence_status"] == "ready"
+    assert body["status"] == "ready"
+    assert body["sequence_count"] >= 1
+    utts = client.get(f"/api/episodes/{ep['id']}/utterances").json()["utterances"]
+    seq_ids = {s["sequence_id"] for s in body["sequences"]}
+    assert all(u["sequence_id"] in seq_ids for u in utts)
+
+
+def test_sequence_batch_uses_ordinals_and_maps_evidence_to_real_utterance_ids() -> None:
+    import re as _re
+    from app.services.llm.base import LLMUsageStats, SequenceInputItem
+    from app.services.segmentation.context_generator import generate_contexts_in_batches
+
+    real_seq_id = "99999999-1111-4111-8111-999999999999"
+    real_u1 = "aaaaaaaa-1111-4111-8111-111111111111"
+    real_u2 = "bbbbbbbb-2222-4222-8222-222222222222"
+
+    item = SequenceInputItem(
+        sequence_id=real_seq_id,
+        utterance_ids=(real_u1, real_u2),
+        utterances=((real_u1, "今日はいい天気だね。"), (real_u2, "そうだね、出かけよう。")),
+        participants=None,
+        speaker_attribution="unavailable",
+        turn_order=("turn_1", "turn_2"),
+    )
+
+    prompts_seen: list[str] = []
+
+    class _OrdinalBatchProvider(MockProvider):
+        def generate_sequence_contexts_batch(self, items, prompt_text, repair_instruction=None):
+            prompts_seen.append(prompt_text)
+            return (
+                json.dumps(
+                    {
+                        "sequences": [
+                            {
+                                "sequence_id": "s1",
+                                "utterance_ids": ["u1", "u2"],
+                                "summary": "Commenting on weather and deciding to go out.",
+                                "topic": "Weather",
+                                "participants": None,
+                                "speaker_attribution": "unavailable",
+                                "turn_order": ["turn_1", "turn_2"],
+                                "setting": {"value": None, "evidence": "not explicit"},
+                                "tone": ["friendly"],
+                                "register": "casual",
+                                "emotional_progression": ["positive"],
+                                "inferences": [
+                                    {
+                                        "claim": "Speaker suggests going out based on good weather.",
+                                        "confidence": "low",
+                                        "evidence_utterance_ids": ["u2"],
+                                    }
+                                ],
+                                "unknowns": ["location"],
+                                "confidence": "low",
+                            }
+                        ]
+                    }
+                ),
+                LLMUsageStats(),
+            )
+
+    contexts = generate_contexts_in_batches(
+        [item],
+        provider=_OrdinalBatchProvider(),
+        prompt_version="seq_prompt_v2",
+        schema_version="seq_schema_v2",
+        batch_size=4,
+    )
+    uuid_re = _re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", _re.I)
+    assert len(prompts_seen) == 1
+    assert not uuid_re.search(prompts_seen[0])
+    assert "[u1]" in prompts_seen[0] and "[u2]" in prompts_seen[0]
+    assert len(contexts) == 1
+    assert contexts[0].sequence_id == real_seq_id
+    assert contexts[0].utterance_ids == [real_u1, real_u2]
+    assert contexts[0].inferences[0].evidence_utterance_ids == [real_u2]
+
+
+def test_no_uuids_in_sequence_prompts_or_review_output(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re as _re
+    import app.services.segmentation.service as seg_svc
+
+    srt_bytes = (FIXTURES_DIR / "synthetic_jp.srt").read_bytes()
+    ep = client.post(
+        "/api/episodes",
+        files={"file": ("no_uuids_seq.srt", srt_bytes, "application/x-subrip")},
+    ).json()
+
+    review_prompts: list[str] = []
+    batch_prompts: list[str] = []
+    review_outputs: list[str] = []
+
+    class _SpyProvider(MockProvider):
+        def review_base_groups(self, groups, prompt_text, repair_instruction=None):
+            review_prompts.append(prompt_text)
+            out, stats = super().review_base_groups(groups, prompt_text, repair_instruction)
+            review_outputs.append(out)
+            return out, stats
+
+        def generate_sequence_contexts_batch(self, items, prompt_text, repair_instruction=None):
+            batch_prompts.append(prompt_text)
+            return super().generate_sequence_contexts_batch(items, prompt_text, repair_instruction)
+
+    monkeypatch.setattr(seg_svc, "get_llm_provider", lambda _s: _SpyProvider())
+    res = client.post(f"/api/episodes/{ep['id']}/segment")
+    assert res.status_code == 200
+    assert res.json()["sequence_status"] == "ready"
+
+    uuid_re = _re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", _re.I)
+    assert review_prompts and not any(uuid_re.search(p) for p in review_prompts)
+    assert batch_prompts and not any(uuid_re.search(p) for p in batch_prompts)
+    assert review_outputs and not any(uuid_re.search(o) for o in review_outputs)
+
+
+def test_sequence_review_max_output_and_compact_prompt() -> None:
+    from app.models.episode import Utterance
+    from app.services.llm.base import BaseGroupSummary
+    from app.services.segmentation.base_grouper import BaseGroup
+    from app.services.segmentation.llm_reviewer import _build_review_prompt, _compact_preview
+
+    captured_max_tokens: list[int] = []
+
+    class _CaptureReviewClient:
+        def __init__(self) -> None:
+            self.models = self
+
+        def generate_content(self, config=None, **_kwargs):
+            captured_max_tokens.append(config.max_output_tokens)
+            return SimpleNamespace(
+                parsed=None,
+                text=json.dumps({"merges": [], "group_labels": []}),
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                usage_metadata=SimpleNamespace(prompt_token_count=15, candidates_token_count=8, total_token_count=23),
+            )
+
+    long_bg = BaseGroup(
+        base_group_id="bg_0",
+        utterances=(Utterance(id="u1", episode_id="ep1", utterance_order=0, cue_ids=[], text="あ" * 150, start_cue_id="c1", end_cue_id="c1", cue_offset_map=[]),),
+        gap_before_ms=None,
+        speaker_labels=(None,),
+    )
+    preview = _compact_preview(long_bg)
+    assert len(preview) <= 64
+    summaries = [BaseGroupSummary(base_group_id="bg_0", utterance_ids=("u1",), preview_text=preview, gap_before_ms=None)]
+    prompt = _build_review_prompt(summaries)
+    assert len(prompt) < 550
+
+    provider = GeminiProvider(api_key="test-key", model_name="gemini-3.5-flash-lite", client=_CaptureReviewClient())
+    provider.review_base_groups(summaries, prompt)
+    assert captured_max_tokens == [1024]
+
+
+def test_confusable_whole_token_matching_no_false_positive_それから_and_noun_たら(
+    db_session: Session,
+) -> None:
+    from app.services.confusables import ConfusableTokenInfo, get_confusables_service
+    from app.services.japanese_nlp.sudachi_tokenizer import get_sudachi_tokenizer
+
+    svc = get_confusables_service(db_session)
+    tok = get_sudachi_tokenizer()
+
+    # 1. それから must NOT match "から / ので / ため"
+    sorekara_toks = [
+        ConfusableTokenInfo(surface=t.surface, lemma=t.lemma, pos=t.pos)
+        for t in tok.tokenize("それから")
+    ]
+    assert svc.match_selection(
+        selected_text="それから",
+        token_lemmas=[t.lemma for t in sorekara_toks],
+        selection_type="word",
+        span_tokens=sorekara_toks,
+    ) is None
+    assert svc.match_selection(
+        selected_text="それから",
+        token_lemmas=[t.lemma for t in sorekara_toks],
+        selection_type="phrase",
+        span_tokens=sorekara_toks,
+    ) is None
+
+    # 2. Noun たら (cod/washbasin homograph) must NOT match conditional "たら / ば / と / なら"
+    noun_tara = [t for t in tok.tokenize("たらを洗う") if t.surface == "たら"]
+    assert noun_tara and noun_tara[0].pos.startswith("名詞")
+    assert svc.match_selection(
+        selected_text="たら",
+        token_lemmas=[noun_tara[0].lemma],
+        selection_type="word",
+        span_tokens=[ConfusableTokenInfo(surface=noun_tara[0].surface, lemma=noun_tara[0].lemma, pos=noun_tara[0].pos)],
+    ) is None
+
+    # 3. Genuine particle から and verb+たら DO match
+    kara_tok = next(t for t in tok.tokenize("寒いから帰る") if t.surface == "から")
+    kara_match = svc.match_selection(
+        selected_text="から",
+        token_lemmas=[kara_tok.lemma],
+        selection_type="word",
+        span_tokens=[ConfusableTokenInfo(surface=kara_tok.surface, lemma=kara_tok.lemma, pos=kara_tok.pos)],
+    )
+    assert kara_match is not None and kara_match.canonical_form == "から / ので / ため"
+
+    tabetara_toks = [
+        ConfusableTokenInfo(surface=t.surface, lemma=t.lemma, pos=t.pos)
+        for t in tok.tokenize("食べたら")
+    ]
+    tara_match = svc.match_selection(
+        selected_text="食べたら",
+        token_lemmas=[t.lemma for t in tabetara_toks],
+        selection_type="grammar",
+        span_tokens=tabetara_toks,
+    )
+    assert tara_match is not None and tara_match.canonical_form == "たら / ば / と / なら"
+
+
+def test_grammar_てくる_no_false_positive_帰ってきなさい() -> None:
+    from app.services.grammar_patterns import UtteranceTokenInput, get_grammar_detector
+    from app.services.japanese_nlp.sudachi_tokenizer import get_sudachi_tokenizer
+
+    tok = get_sudachi_tokenizer()
+    detector = get_grammar_detector()
+
+    # 帰ってきなさい (て + き + なさい) must NOT falsely trigger 〜てくる
+    text_imperative = "早く帰ってきなさい"
+    toks_imp = [
+        UtteranceTokenInput(
+            surface=t.surface,
+            lemma=t.lemma,
+            reading=t.reading,
+            pos=t.pos,
+            utterance_start_utf16=t.display_start_utf16,
+            utterance_end_utf16=t.display_end_utf16,
+        )
+        for t in tok.tokenize(text_imperative)
+    ]
+    matches_imp = detector.detect(text_imperative, toks_imp)
+    assert not any(m.pattern_id == "n4_te_kuru" for m in matches_imp)
+
+    # Noun たら must NOT falsely trigger 〜たら conditional, whereas 眠りから目覚めたら DOES
+    matches_noun = detector.detect(
+        "たらを洗う",
+        [
+            UtteranceTokenInput(t.surface, t.lemma, t.reading, t.pos, t.display_start_utf16, t.display_end_utf16)
+            for t in tok.tokenize("たらを洗う")
+        ],
+    )
+    assert not any(m.pattern_id == "n4_tara_conditional" for m in matches_noun)
+
+    text_cond = "眠りから目覚めたら"
+    matches_cond = detector.detect(
+        text_cond,
+        [
+            UtteranceTokenInput(t.surface, t.lemma, t.reading, t.pos, t.display_start_utf16, t.display_end_utf16)
+            for t in tok.tokenize(text_cond)
+        ],
+    )
+    assert any(m.pattern_id == "n4_tara_conditional" for m in matches_cond)
+
+    # Genuine 〜てくる (行ってきた) still matches
+    text_kuru = "ちょっと行ってきた"
+    matches_kuru = detector.detect(
+        text_kuru,
+        [
+            UtteranceTokenInput(t.surface, t.lemma, t.reading, t.pos, t.display_start_utf16, t.display_end_utf16)
+            for t in tok.tokenize(text_kuru)
+        ],
+    )
+    assert any(m.pattern_id == "n4_te_kuru" for m in matches_kuru)
+
+
+def test_quick_tier_no_examples_and_capped_prompt_tokens() -> None:
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-uuid-1234",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[("prev-id", "前の台詞"), ("next-id", "次の台詞")],
+        sequence_summary="要約" * 5,
+        sequence_topic="会話",
+        sequence_register="casual",
+        dictionary_senses=["sense 1", "sense 2", "sense 3"],
+        confusable=None,
+    )
+    assert ctx.target_example_count == 0
+    assert "examples=[]" in ctx.prompt_text
+    assert len(ctx.neighbour_utterances) <= 1
+    assert len(ctx.dictionary_senses) <= 2
+    assert ctx.estimated_prompt_tokens <= 800
+
+
+def test_deep_tier_max_two_examples_and_capped_prompt_tokens() -> None:
+    ctx = build_analysis_prompt_context(
+        tier="deep",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-uuid-1234",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[("prev-id", "前の台詞"), ("next-id", "次の台詞")],
+        sequence_summary="要約" * 5,
+        sequence_topic="会話",
+        sequence_register="casual",
+        dictionary_senses=["sense 1", "sense 2", "sense 3"],
+        confusable=None,
+    )
+    assert ctx.target_example_count == 2
+    assert len(ctx.dictionary_senses) <= 3
+    assert ctx.estimated_prompt_tokens <= 1400
+
+
+def test_prompt_builder_omits_full_jmdict_and_uuids() -> None:
+    import re as _re
+
+    long_sense = "very detailed dictionary definition " + ("X" * 200)
+    u_id = "123e4567-e89b-12d3-a456-426614174000"
+    n_id = "223e4567-e89b-12d3-a456-426614174001"
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="天気",
+        lemma="天気",
+        reading="てんき",
+        utterance_id=u_id,
+        utterance_text="今日は<b>いい天気</b>ですね。",
+        neighbour_utterances=[(n_id, "昨日も雨だった。")],
+        sequence_summary="あ" * 450,
+        sequence_topic="天気",
+        sequence_register="casual",
+        dictionary_senses=[long_sense, long_sense, long_sense],
+        confusable=None,
+    )
+    uuid_re = _re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", _re.I)
+    assert not uuid_re.search(ctx.prompt_text)
+    assert "<b>" not in ctx.prompt_text
+    assert "[u0]" in ctx.prompt_text
+    assert "[u1]" in ctx.prompt_text
+    assert len(ctx.dictionary_senses) == 2
+    assert all(len(s) <= 80 for s in ctx.dictionary_senses)
+    assert len(ctx.sequence_summary or "") <= 300
+
+
+def test_per_tier_model_routing_and_last_healthy_model_skips_dead_primary() -> None:
+    core_schema = _make_fake_core_schema(["u0"])
+    ctx_quick = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-1",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+    ctx_deep = build_analysis_prompt_context(
+        tier="deep",
+        selection_type="word",
+        selected_text="仕方ない",
+        lemma="仕方ない",
+        reading="しかたない",
+        utterance_id="utt-1",
+        utterance_text="仕方ないよね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    class _RoutingFakeClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+            self.models = self
+
+        def generate_content(self, model: str, config=None, **_kwargs):
+            self.calls.append((model, config.max_output_tokens))
+            if model == "gemini-3.5-flash-lite":
+                raise errors.APIError(
+                    404,
+                    {"error": {"code": 404, "message": "Model missing", "status": "NOT_FOUND"}},
+                )
+            return SimpleNamespace(
+                parsed=core_schema,
+                text=None,
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                usage_metadata=SimpleNamespace(prompt_token_count=12, candidates_token_count=18, total_token_count=30),
+            )
+
+    fake = _RoutingFakeClient()
+    provider = GeminiProvider(
+        api_key="test-key",
+        model_name="gemini-3.8-flash",
+        quick_model="gemini-3.5-flash-lite",
+        deep_model="gemini-3.6-flash",
+        segmentation_model="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.6-flash"],
+        client=fake,
+    )
+
+    # First quick call sees quick_model 404 -> falls back once to gemini-3.8-flash and remembers last healthy model
+    q1 = provider.generate_contextual_analysis(ctx_quick)
+    assert q1.actual_model == "gemini-3.8-flash"
+    # Second quick call skips dead gemini-3.5-flash-lite completely!
+    q2 = provider.generate_contextual_analysis(ctx_quick)
+    assert q2.actual_model == "gemini-3.8-flash"
+    # Deep call routes directly to configured deep_model ("gemini-3.6-flash") with deep cap (2560)
+    d1 = provider.generate_contextual_analysis(ctx_deep)
+    assert d1.actual_model == "gemini-3.6-flash"
+
+    assert fake.calls == [
+        ("gemini-3.5-flash-lite", 1024),
+        ("gemini-3.8-flash", 1024),
+        ("gemini-3.8-flash", 1024),
+        ("gemini-3.6-flash", 2560),
+    ]
+
+
+def test_max_tokens_raises_clear_error_no_same_cap_retry() -> None:
+    test_gemini_max_tokens_finish_reason_fails_without_repair_retry  # covered alongside caplog check
+    ctx = build_analysis_prompt_context(
+        tier="quick",
+        selection_type="word",
+        selected_text="天気",
+        lemma="天気",
+        reading="てんき",
+        utterance_id="utt-1",
+        utterance_text="いい天気ですね。",
+        neighbour_utterances=[],
+        sequence_summary=None,
+        sequence_topic=None,
+        sequence_register=None,
+        dictionary_senses=[],
+        confusable=None,
+    )
+
+    class _TruncatedClient:
+        def __init__(self) -> None:
+            self.attempts = 0
+            self.models = self
+
+        def generate_content(self, **_kwargs):
+            self.attempts += 1
+            return SimpleNamespace(
+                parsed=None,
+                text='{"lemma": "天気"',
+                candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)],
+                usage_metadata=SimpleNamespace(prompt_token_count=40, candidates_token_count=100, thoughts_token_count=884, total_token_count=1024),
+            )
+
+    fake = _TruncatedClient()
+    provider = GeminiProvider(api_key="test-key", model_name="gemini-3.6-flash", client=fake)
+    with pytest.raises(LLMAnalysisError) as exc_info:
+        provider.generate_contextual_analysis(ctx)
+    assert "MAX_TOKENS" in str(exc_info.value)
+    assert fake.attempts == 1

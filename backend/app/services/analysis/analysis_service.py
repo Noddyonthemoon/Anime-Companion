@@ -5,7 +5,9 @@ from __future__ import annotations
 from concurrent.futures import Future
 import hashlib
 import json
+import logging
 import threading
+import time
 import uuid
 from typing import Literal
 
@@ -35,15 +37,19 @@ from app.services.analysis.prompt_builder import (
     AnalysisBudgetExceededError,
     build_analysis_prompt_context,
 )
-from app.services.confusables import ConfusableMatch, get_confusables_service
+from app.services.confusables import ConfusableMatch, ConfusableTokenInfo, get_confusables_service
 from app.services.dictionary import get_dictionary_service
 from app.services.llm import (
     LLMAnalysisError,
     LLMProvider,
+    get_last_healthy_model,
     get_llm_provider,
+    record_llm_usage_metric,
 )
 from app.services.llm.base import AnalysisGenerationResult
 from app.services.llm.gemini_provider import is_model_in_cooldown, is_model_unavailable
+
+logger = logging.getLogger(__name__)
 
 
 class AnalysisValidationError(ValueError):
@@ -132,14 +138,27 @@ def compute_core_cache_key(
     ).hexdigest()
 
 
-def _candidate_models_for_lookup(provider: LLMProvider, settings: Settings) -> list[str]:
+def _candidate_models_for_lookup(
+    provider: LLMProvider, settings: Settings, tier: str = "quick"
+) -> list[str]:
     if provider.provider_name == "gemini":
-        primary = provider.model_name
-        fallbacks = settings.gemini_fallback_model_list
-        # Check primary only unless primary is in cooldown or marked unavailable (matches M4-03).
+        primary = (
+            provider.primary_model_for_tier(tier)
+            if hasattr(provider, "primary_model_for_tier")
+            else provider.model_name
+        )
+        candidates: list[str] = []
+        last_healthy = get_last_healthy_model(tier)
+        if last_healthy:
+            candidates.append(last_healthy)
+        if primary not in candidates:
+            candidates.append(primary)
+        # Check fallbacks only when primary is in cooldown or marked unavailable (matches M4-03).
         if is_model_in_cooldown(primary) is not None or is_model_unavailable(primary) is not None:
-            return [primary, *fallbacks]
-        return [primary]
+            for extra in [provider.model_name, *settings.gemini_fallback_model_list]:
+                if extra and extra not in candidates:
+                    candidates.append(extra)
+        return candidates
     return [provider.model_name]
 
 
@@ -399,8 +418,14 @@ def run_analysis(
     )
     seq_ctx_hash = compute_sequence_context_hash(seq_ctx)
 
-    # Check level-independent core cache across primary and fallback models
-    candidate_models = _candidate_models_for_lookup(llm, settings)
+    # Check level-independent core cache across primary / last-healthy / fallback models
+    t_req = time.perf_counter()
+    requested_model = (
+        llm.primary_model_for_tier(request.tier)
+        if hasattr(llm, "primary_model_for_tier")
+        else llm.model_name
+    )
+    candidate_models = _candidate_models_for_lookup(llm, settings, tier=request.tier)
     for model_name in candidate_models:
         candidate_key = compute_core_cache_key(
             episode_id=episode.id,
@@ -443,6 +468,21 @@ def run_analysis(
                 settings=settings,
                 matched_confusable_canonical=matched_canonical,
             )
+            record_llm_usage_metric(
+                tier=request.tier,
+                model=existing.model,
+                cached=True,
+            )
+            logger.info(
+                "analysis_request provider=%s tier=%s requested_model=%s actual_model=%s "
+                "attempts=0 cached=True prompt_tokens=0 completion_tokens=0 thoughts_tokens=0 "
+                "total_tokens=0 latency_ms=%.2f",
+                llm.provider_name,
+                request.tier,
+                requested_model,
+                existing.model,
+                (time.perf_counter() - t_req) * 1000.0,
+            )
             return _build_response_from_core(
                 record=existing,
                 core_payload=core_payload,
@@ -466,7 +506,7 @@ def run_analysis(
         else None
     )
 
-    # Neighbouring utterances (up to 2: prev + next)
+    # Neighbouring utterances: quick max 1 (prefer prev, else next), deep max 2 (or 1 if long whole-utterance)
     neighbours: list[tuple[str, str]] = []
     prev_utt = db.scalar(
         select(Utterance)
@@ -478,38 +518,50 @@ def run_analysis(
     )
     if prev_utt is not None:
         neighbours.append((prev_utt.id, prev_utt.text))
-    next_utt = db.scalar(
-        select(Utterance)
-        .where(
-            Utterance.episode_id == episode.id,
-            Utterance.utterance_order == utterance.utterance_order + 1,
+    if request.tier == "deep" or not neighbours:
+        next_utt = db.scalar(
+            select(Utterance)
+            .where(
+                Utterance.episode_id == episode.id,
+                Utterance.utterance_order == utterance.utterance_order + 1,
+            )
+            .limit(1)
         )
-        .limit(1)
-    )
-    if next_utt is not None:
-        neighbours.append((next_utt.id, next_utt.text))
+        if next_utt is not None:
+            neighbours.append((next_utt.id, next_utt.text))
 
-    # Top 3 JMdict senses
+    # Top JMdict short glosses (max 2 quick, 3 deep)
+    sense_cap = 2 if request.tier == "quick" else 3
     dict_svc = get_dictionary_service(settings.resolved_jmdict_path())
     dict_res = dict_svc.lookup(query=resolved_lemma, reading=resolved_reading, limit=2)
     dictionary_senses: list[str] = []
     for entry in dict_res.entries:
         for sense in entry.senses:
-            if len(dictionary_senses) >= 3:
+            if len(dictionary_senses) >= sense_cap:
                 break
             dictionary_senses.append("; ".join(sense.glosses))
-        if len(dictionary_senses) >= 3:
+        if len(dictionary_senses) >= sense_cap:
             break
 
-    # Curated confusable match
+    # Curated confusable match (whole-token lemma + POS + span boundaries)
     confusables_svc = get_confusables_service(db)
     matched_confusable: ConfusableMatch | None = confusables_svc.match_selection(
         selected_text=request.selected_text,
         token_lemmas=[t.lemma for t in span_tokens],
         selection_type=request.selection_type,
+        span_tokens=[
+            ConfusableTokenInfo(surface=t.surface_form, lemma=t.lemma, pos=t.part_of_speech)
+            for t in span_tokens
+        ],
     )
 
     _, known_lemmas = compute_known_vocab_hash(db)
+
+    tier_budget = (
+        min(settings.analysis_max_prompt_tokens, settings.analysis_quick_max_prompt_tokens)
+        if request.tier == "quick"
+        else settings.analysis_deep_max_prompt_tokens
+    )
 
     try:
         prompt_ctx = build_analysis_prompt_context(
@@ -526,7 +578,7 @@ def run_analysis(
             sequence_register=seq_ctx.register if seq_ctx else None,
             dictionary_senses=dictionary_senses,
             confusable=matched_confusable,
-            max_prompt_tokens=settings.analysis_max_prompt_tokens,
+            max_prompt_tokens=tier_budget,
             learner_level_hint=None,  # keep core prompt level-independent
             known_vocab_count=len(known_lemmas),
         )
@@ -547,7 +599,7 @@ def run_analysis(
         prompt_version=settings.analysis_prompt_version,
         schema_version=settings.analysis_schema_version,
         provider=llm.provider_name,
-        actual_model=llm.model_name,
+        actual_model=requested_model,
         tier=request.tier,
     )
 
@@ -556,6 +608,22 @@ def run_analysis(
         provider=llm,
         prompt_ctx=prompt_ctx,
         max_concurrency=settings.analysis_max_concurrency,
+    )
+
+    logger.info(
+        "analysis_request provider=%s tier=%s requested_model=%s actual_model=%s "
+        "attempts=%d cached=False prompt_tokens=%d completion_tokens=%d thoughts_tokens=%d "
+        "total_tokens=%d latency_ms=%.2f",
+        llm.provider_name,
+        request.tier,
+        requested_model,
+        gen.actual_model,
+        gen.usage.attempts,
+        gen.usage.prompt_tokens,
+        gen.usage.completion_tokens,
+        gen.usage.thoughts_tokens,
+        gen.usage.total_tokens,
+        gen.usage.latency_ms,
     )
 
     actual_key = compute_core_cache_key(

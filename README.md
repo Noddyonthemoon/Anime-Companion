@@ -55,8 +55,8 @@ To enable live contextual explanations using the official `google-genai` SDK:
    - Free-tier quotas are enforced **per Google Cloud project** (not per API key), measured in **RPM**, **TPM**, and **RPD** (daily quota resets at **midnight Pacific Time**, `America/Los_Angeles`).
    - Google no longer publishes fixed per-model RPD numbers in public docs; check your live project limits and current usage in **Google AI Studio** (`aistudio.google.com`).
    - Because free-tier RPD on `gemini-3.8-flash` can be tight (reportedly as low as ~20 RPD depending on project/time), this app:
-     - **Zero-LLM upload by default:** `POST /api/episodes` runs deterministic parsing, utterance assembly, and M2 NLP only (`sequence_status="pending"` or `"skipped"`), returning immediately with zero Gemini calls. Sequence context generation is explicitly user-triggered via `"Generate sequence context"` (`POST /api/episodes/{id}/segment`) with small Gemini batches (`batch_size=4`, compact token budget `1600`) and bounded 503/504 retries (max 2 attempts on the same model).
-     - **Generous thinking + JSON output budgets:** Thinking tokens count toward `max_output_tokens`, so defaults are set to `4096` (sequence review), `8192` (sequence batch context), `2048` (`quick`), and `4096` (`deep`), with `GEMINI_SEQUENCE_THINKING_LEVEL=MINIMAL` (stepping up to `LOW` on `gemini-3.8-flash` which rejects `MINIMAL`), `LOW` (`quick`), and `MEDIUM` (`deep`).
+     - **Zero-LLM upload & local-first defaults:** `POST /api/episodes` runs deterministic parsing, utterance assembly, and M2 NLP only (`sequence_status="pending"` or `"skipped"`), returning immediately with zero Gemini calls. Clicking an at/below-level single word opens the local JMdict + JLPT + frequency card immediately (`Explain with Gemini` button triggers LLM on demand unless `"Auto-explain easy words"` is enabled). Sequence context generation is explicitly user-triggered via `"Generate sequence context"` (`POST /api/episodes/{id}/segment`) with non-fatal ordinal review fallback, compact batches (`batch_size=4`, prompt cap `1200`), and bounded 503/504 retries.
+     - **Per-tier model routing & slim token budgets:** `GEMINI_QUICK_MODEL` (`gemini-3.5-flash-lite`, `MINIMAL` thinking, `max_output_tokens=1024`, `0` AI examples), `GEMINI_DEEP_MODEL` (`gemini-3.6-flash`, `LOW` thinking, `max_output_tokens=2560`, `<= 2` AI examples), and `GEMINI_SEGMENTATION_MODEL` (`gemini-3.5-flash-lite`, `1024` review / `3072` batch) avoid quota waste and eliminate fallback retry loops via an in-process last-healthy-model cache. All prompts map UUIDs to short local ordinals (`[0]`, `s1`, `u0`, `u1`) server-side.
      - Never calls Gemini on upload for per-cue analysis, display toggles, JLPT filtering, furigana, scrolling, or `"Show all annotations"`.
      - Coalesces concurrent duplicate selections into one job and caps concurrency (`ANALYSIS_MAX_CONCURRENCY=2`).
      - Backs off on transient `429`/`503`/timeouts (honouring `Retry-After`), falls back once across `GEMINI_FALLBACK_MODELS` on `404` or exhausted `429` only, does **not** retry/fallback on `400`/`401`/`403` or `MAX_TOKENS`, and places exhausted models into an **in-process cooldown** (until midnight Pacific for daily quota `429`, or `GEMINI_RPM_COOLDOWN_SECONDS` for repeated RPM `429`s; single-process deployment assumption).
@@ -142,20 +142,24 @@ See [`.env.example`](.env.example):
 - `LLM_PROVIDER`: `mock` (default) or `gemini`
 - `LLM_MODEL`: `mock-companion-v1`
 - `GEMINI_API_KEY` / `GOOGLE_API_KEY`: backend-only secret key when `LLM_PROVIDER=gemini`
-- `GEMINI_MODEL`: `gemini-3.8-flash` (default)
+- `GEMINI_MODEL`: `gemini-3.8-flash` (legacy/shared fallback)
+- `GEMINI_QUICK_MODEL`: `gemini-3.5-flash-lite`
+- `GEMINI_DEEP_MODEL`: `gemini-3.6-flash`
+- `GEMINI_SEGMENTATION_MODEL`: `gemini-3.5-flash-lite`
 - `GEMINI_FALLBACK_MODELS`: optional comma-separated fallback list (e.g. `gemini-3.6-flash,gemini-3.5-flash-lite`)
 - `GEMINI_TIMEOUT_MS`: `60000`
 - `GEMINI_RPM_COOLDOWN_SECONDS`: `60`
-- `GEMINI_SEQUENCE_REVIEW_MAX_OUTPUT_TOKENS`: `4096`
-- `GEMINI_SEQUENCE_BATCH_MAX_OUTPUT_TOKENS`: `8192`
-- `GEMINI_QUICK_MAX_OUTPUT_TOKENS`: `2048`
-- `GEMINI_DEEP_MAX_OUTPUT_TOKENS`: `4096`
+- `GEMINI_SEQUENCE_REVIEW_MAX_OUTPUT_TOKENS`: `1024`
+- `GEMINI_SEQUENCE_BATCH_MAX_OUTPUT_TOKENS`: `3072`
+- `GEMINI_QUICK_MAX_OUTPUT_TOKENS`: `1024`
+- `GEMINI_DEEP_MAX_OUTPUT_TOKENS`: `2560`
 - `GEMINI_SEQUENCE_THINKING_LEVEL`: `MINIMAL` (automatically uses `LOW` on `gemini-3.8-flash`)
-- `GEMINI_QUICK_THINKING_LEVEL`: `LOW`
-- `GEMINI_DEEP_THINKING_LEVEL`: `MEDIUM`
+- `GEMINI_QUICK_THINKING_LEVEL`: `MINIMAL`
+- `GEMINI_DEEP_THINKING_LEVEL`: `LOW`
 - `GEMINI_CHECK_MODELS_ON_STARTUP`: `true` (runs `models.list()` once at boot outside tests; zero token burn)
 - `ANALYSIS_MAX_CONCURRENCY`: `2`
-- `ANALYSIS_MAX_PROMPT_TOKENS`: `2400`
+- `ANALYSIS_QUICK_MAX_PROMPT_TOKENS`: `800`
+- `ANALYSIS_DEEP_MAX_PROMPT_TOKENS`: `1400`
 - `DATABASE_URL`: `sqlite:///../data/app.db`
 - `UPLOAD_DIR`: `../data/uploads`
 - `MAX_UPLOAD_BYTES`: `5242880` (5 MiB)

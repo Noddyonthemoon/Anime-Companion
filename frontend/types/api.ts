@@ -274,6 +274,7 @@ export interface UserSettings {
   frequency_suppress_threshold: number;
   preferred_translation_language: string;
   companion_mode_default: boolean;
+  auto_llm_below_level_single_token?: boolean;
 }
 
 export type UserSettingsUpdate = Partial<UserSettings>;

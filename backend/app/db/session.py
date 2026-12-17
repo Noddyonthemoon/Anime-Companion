@@ -78,6 +78,15 @@ def init_db(engine: Engine | None = None) -> None:
                         "ALTER TABLE episodes ADD COLUMN sequence_status VARCHAR(32) NOT NULL DEFAULT 'pending'"
                     )
 
+            settings_cols = {
+                row[1]
+                for row in conn.exec_driver_sql("PRAGMA table_info(user_settings)").fetchall()
+            }
+            if settings_cols and "auto_llm_below_level_single_token" not in settings_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE user_settings ADD COLUMN auto_llm_below_level_single_token BOOLEAN NOT NULL DEFAULT 0"
+                )
+
     with Session(target) as seed_session:
         seed_confusables(seed_session)
 

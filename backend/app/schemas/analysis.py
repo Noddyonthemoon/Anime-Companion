@@ -155,6 +155,7 @@ def validate_core_payload(
     has_confusable: bool,
     allowed_evidence_ids: set[str],
     provider_name: str,
+    evidence_label_to_id: dict[str, str] | None = None,
 ) -> AnalysisCorePayload:
     """Run semantic validators post-parse (evidence, confusables, HTML/script, speakers)."""
     sanitize_and_check_text(raw_output.lemma, "lemma")
@@ -196,13 +197,20 @@ def validate_core_payload(
     for t in raw_output.nuance.tone:
         sanitize_and_check_text(t, "nuance.tone")
 
-    ev_ids = [eid for eid in raw_output.nuance.evidence_utterance_ids if eid]
+    ev_ids = [eid.strip() for eid in raw_output.nuance.evidence_utterance_ids if eid and eid.strip()]
     if allowed_evidence_ids:
         ev_ids = [eid for eid in ev_ids if eid in allowed_evidence_ids]
         if not ev_ids:
             raise ValueError(
                 "nuance.evidence_utterance_ids must cite at least one valid utterance_id in scope."
             )
+    if evidence_label_to_id:
+        mapped_ev_ids: list[str] = []
+        for eid in ev_ids:
+            resolved_id = evidence_label_to_id.get(eid, eid)
+            if resolved_id not in mapped_ev_ids:
+                mapped_ev_ids.append(resolved_id)
+        ev_ids = mapped_ev_ids
 
     nuance = NuanceInfo(
         tone=raw_output.nuance.tone or ["conversational"],
@@ -229,7 +237,7 @@ def validate_core_payload(
             )
         )
 
-    max_examples = 2 if tier == "quick" else 4
+    max_examples = 0 if tier == "quick" else 2
     examples: list[ExampleItem] = []
     for ex in raw_output.examples[:max_examples]:
         sanitize_and_check_text(ex.sentence, "examples.sentence")

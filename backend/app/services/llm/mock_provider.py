@@ -265,6 +265,7 @@ class MockProvider(LLMProvider):
             has_confusable=has_confusable,
             allowed_evidence_ids=set(ctx.allowed_evidence_ids),
             provider_name=self.provider_name,
+            evidence_label_to_id=dict(ctx.evidence_label_to_id) if ctx.evidence_label_to_id else None,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         completion_tokens = max(1, len(validated.model_dump_json()) // 4)
@@ -276,6 +277,8 @@ class MockProvider(LLMProvider):
                 completion_tokens=completion_tokens,
                 total_tokens=ctx.estimated_prompt_tokens + completion_tokens,
                 latency_ms=elapsed_ms,
+                thoughts_tokens=0,
+                attempts=1,
             ),
         )
 
@@ -286,7 +289,7 @@ class MockProvider(LLMProvider):
         repair_instruction: str | None = None,
     ) -> tuple[str, LLMUsageStats]:
         t0 = time.perf_counter()
-        reviewed: list[dict] = []
+        merges: list[dict] = []
         idx = 0
         while idx < len(groups):
             curr = groups[idx]
@@ -296,24 +299,18 @@ class MockProvider(LLMProvider):
                 and len(groups[idx + 1].utterance_ids) == 1
                 and (groups[idx + 1].gap_before_ms is not None and groups[idx + 1].gap_before_ms <= 2500)
             ):
-                nxt = groups[idx + 1]
-                reviewed.append(
+                merges.append(
                     {
-                        "base_group_ids": [curr.base_group_id, nxt.base_group_id],
+                        "start": idx,
+                        "end": idx + 1,
                         "label": "Mock-merged short exchange",
                     }
                 )
                 idx += 2
             else:
-                reviewed.append(
-                    {
-                        "base_group_ids": [curr.base_group_id],
-                        "label": None,
-                    }
-                )
                 idx += 1
 
-        payload = json.dumps({"groups": reviewed}, ensure_ascii=False)
+        payload = json.dumps({"merges": merges, "group_labels": []}, ensure_ascii=False)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         prompt_tokens = max(1, len(prompt_text) // 4)
         completion_tokens = max(1, len(payload) // 4)
@@ -331,8 +328,10 @@ class MockProvider(LLMProvider):
         repair_instruction: str | None = None,
     ) -> tuple[str, LLMUsageStats]:
         t0 = time.perf_counter()
+        use_ordinals = "Sequence s1 |" in prompt_text
         contexts: list[dict] = []
-        for item in items:
+        u_counter = 1
+        for s_idx, item in enumerate(items, start=1):
             texts = [text.replace("\n", " ").strip() for _, text in item.utterances]
             snippet = texts[0][:42] + ("…" if len(texts[0]) > 42 else "") if texts else ""
             register, tone, progression = _infer_register_and_tone(texts)
@@ -348,10 +347,24 @@ class MockProvider(LLMProvider):
                 else f"Subtitle sequence covering {len(item.utterance_ids)} utterance(s)."
             )
 
+            if use_ordinals:
+                rendered_count = (
+                    6 if len(item.utterances) > 8 else len(item.utterances)
+                )
+                seq_u_ords = [f"u{u_counter + k}" for k in range(rendered_count)]
+                u_counter += rendered_count
+                seq_id_out = f"s{s_idx}"
+                utt_ids_out = seq_u_ords
+                ev_ids_out = [seq_u_ords[0]]
+            else:
+                seq_id_out = item.sequence_id
+                utt_ids_out = list(item.utterance_ids)
+                ev_ids_out = [item.utterance_ids[0]]
+
             contexts.append(
                 {
-                    "sequence_id": item.sequence_id,
-                    "utterance_ids": list(item.utterance_ids),
+                    "sequence_id": seq_id_out,
+                    "utterance_ids": utt_ids_out,
                     "summary": summary,
                     "topic": topic,
                     "participants": list(item.participants) if item.participants is not None else None,
@@ -368,7 +381,7 @@ class MockProvider(LLMProvider):
                         {
                             "claim": f"Utterance uses {register} phrasing in the quoted subtitle line.",
                             "confidence": "low",
-                            "evidence_utterance_ids": [item.utterance_ids[0]],
+                            "evidence_utterance_ids": ev_ids_out,
                         }
                     ],
                     "unknowns": unknowns,

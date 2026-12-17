@@ -33,11 +33,11 @@ class Settings(BaseSettings):
     utterance_max_cues: int = 3
 
     segmentation_version: str = "seg_v1"
-    sequence_prompt_version: str = "seq_prompt_v1"
-    sequence_schema_version: str = "seq_schema_v1"
+    sequence_prompt_version: str = "seq_prompt_v2"
+    sequence_schema_version: str = "seq_schema_v2"
     sequence_batch_size: int = 8
     gemini_sequence_batch_size: int = 4
-    sequence_max_batch_prompt_tokens: int = 1600
+    sequence_max_batch_prompt_tokens: int = 1200
     sequence_max_gap_ms: int = 4000
     sequence_max_utterances: int = 12
 
@@ -48,22 +48,27 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     google_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.8-flash"
+    gemini_quick_model: str = "gemini-3.5-flash-lite"
+    gemini_deep_model: str = "gemini-3.6-flash"
+    gemini_segmentation_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_models: str = ""
     gemini_timeout_ms: int = 60000
     gemini_rpm_cooldown_seconds: int = 60
-    gemini_sequence_review_max_output_tokens: int = 4096
-    gemini_sequence_batch_max_output_tokens: int = 8192
-    gemini_quick_max_output_tokens: int = 2048
-    gemini_deep_max_output_tokens: int = 4096
+    gemini_sequence_review_max_output_tokens: int = 1024
+    gemini_sequence_batch_max_output_tokens: int = 3072
+    gemini_quick_max_output_tokens: int = 1024
+    gemini_deep_max_output_tokens: int = 2560
     gemini_sequence_thinking_level: str = "MINIMAL"
-    gemini_quick_thinking_level: str = "LOW"
-    gemini_deep_thinking_level: str = "MEDIUM"
+    gemini_quick_thinking_level: str = "MINIMAL"
+    gemini_deep_thinking_level: str = "LOW"
     gemini_check_models_on_startup: bool = True
 
     analysis_max_concurrency: int = 2
-    analysis_max_prompt_tokens: int = 2400
-    analysis_prompt_version: str = "analysis_prompt_v1"
-    analysis_schema_version: str = "analysis_schema_v1"
+    analysis_max_prompt_tokens: int = 1400
+    analysis_quick_max_prompt_tokens: int = 800
+    analysis_deep_max_prompt_tokens: int = 1400
+    analysis_prompt_version: str = "analysis_prompt_v2"
+    analysis_schema_version: str = "analysis_schema_v2"
 
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
@@ -82,19 +87,24 @@ class Settings(BaseSettings):
     def resolved_gemini_api_key(self) -> str | None:
         for secret in (self.gemini_api_key, self.google_api_key, self.llm_api_key):
             if secret is not None:
-                val = secret.get_secret_value().strip()
+                raw = secret if isinstance(secret, str) else secret.get_secret_value()
+                val = raw.strip()
                 if val:
                     return val
         return None
 
     def resolved_active_model_name(self) -> str:
         if self.llm_provider.strip().lower() == "gemini":
-            return self.gemini_model.strip() or "gemini-3.8-flash"
+            return (
+                self.gemini_quick_model.strip()
+                or self.gemini_model.strip()
+                or "gemini-3.8-flash"
+            )
         return self.llm_model
 
     def resolved_sequence_batch_size(self) -> int:
         if self.llm_provider.strip().lower() == "gemini":
-            return max(1, min(4, self.gemini_sequence_batch_size))
+            return max(1, min(6, self.gemini_sequence_batch_size))
         return max(1, min(10, self.sequence_batch_size))
 
     def resolved_data_dir(self) -> Path:

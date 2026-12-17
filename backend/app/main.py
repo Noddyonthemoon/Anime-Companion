@@ -23,8 +23,14 @@ async def lifespan(app: FastAPI):
     ):
         check_gemini_models_availability(
             api_key=settings.resolved_gemini_api_key(),
-            primary_model=settings.gemini_model,
-            fallback_models=settings.gemini_fallback_model_list,
+            primary_model=settings.resolved_active_model_name(),
+            fallback_models=[
+                settings.gemini_model,
+                settings.gemini_quick_model,
+                settings.gemini_deep_model,
+                settings.gemini_segmentation_model,
+                *settings.gemini_fallback_model_list,
+            ],
         )
     yield
 

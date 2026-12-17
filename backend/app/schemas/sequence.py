@@ -132,7 +132,7 @@ class EpisodeContextsResponse(BaseModel):
 
 
 class SequenceReviewGroup(BaseModel):
-    """Bounded LLM review result: merges adjacent base group IDs and optionally relabels."""
+    """Legacy bounded LLM review result: merges adjacent base group IDs and optionally relabels."""
 
     base_group_ids: list[str] = Field(min_length=1)
     label: str | None = Field(default=None, max_length=255)
@@ -142,23 +142,65 @@ class SequenceReviewResponse(BaseModel):
     groups: list[SequenceReviewGroup] = Field(min_length=1)
 
 
+class SequenceMergeRangeOut(BaseModel):
+    """Ordinal-indexed adjacent merge range [start..end] inclusive."""
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    label: str | None = Field(default=None, max_length=255)
+
+    @field_validator("label")
+    @classmethod
+    def check_label(cls, value: str | None) -> str | None:
+        if value is not None:
+            _assert_no_speaker_placeholder(value, "merges[].label")
+        return value
+
+
+class SequenceGroupLabelOut(BaseModel):
+    """Optional label override for a single unmerged ordinal group."""
+
+    index: int = Field(ge=0)
+    label: str = Field(min_length=1, max_length=255)
+
+    @field_validator("label")
+    @classmethod
+    def check_label(cls, value: str) -> str:
+        _assert_no_speaker_placeholder(value, "group_labels[].label")
+        return value
+
+
+class SequenceReviewOrdinalResponse(BaseModel):
+    """Compact ordinal-based review response (allows empty merges/labels no-op)."""
+
+    merges: list[SequenceMergeRangeOut] = Field(default_factory=list)
+    group_labels: list[SequenceGroupLabelOut] = Field(default_factory=list)
+
+
 class SequenceBatchContextResponse(BaseModel):
     sequences: list[SequenceContextPayload] = Field(min_length=1)
 
 
 # ---------------------------------------------------------------------------
 # Flat Gemini-compatible structured-output schemas (no constraints/validators).
-# Post-parse validation runs through SequenceReviewResponse / SequenceBatchContextResponse.
+# Post-parse validation runs through SequenceReviewOrdinalResponse / SequenceBatchContextResponse.
 # ---------------------------------------------------------------------------
 
 
-class GeminiSequenceReviewGroupSchema(BaseModel):
-    base_group_ids: list[str]
+class GeminiSequenceMergeRangeSchema(BaseModel):
+    start: int
+    end: int
     label: str | None = None
 
 
+class GeminiSequenceGroupLabelSchema(BaseModel):
+    index: int
+    label: str
+
+
 class GeminiSequenceReviewSchema(BaseModel):
-    groups: list[GeminiSequenceReviewGroupSchema]
+    merges: list[GeminiSequenceMergeRangeSchema]
+    group_labels: list[GeminiSequenceGroupLabelSchema]
 
 
 class GeminiSequenceSettingSchema(BaseModel):

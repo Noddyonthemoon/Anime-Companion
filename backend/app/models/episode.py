@@ -295,3 +295,4 @@ class UserSettings(Base):
     preferred_translation_language: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
     companion_mode_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     frequency_suppress_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=2000)
+    auto_llm_below_level_single_token: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

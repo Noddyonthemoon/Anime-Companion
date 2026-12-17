@@ -27,6 +27,8 @@ class LLMUsageStats:
     completion_tokens: int = 0
     total_tokens: int = 0
     latency_ms: float = 0.0
+    thoughts_tokens: int = 0
+    attempts: int = 1
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ class AnalysisPromptContext:
     prompt_text: str
     estimated_prompt_tokens: int
     trimmed_sections: tuple[str, ...] = ()
+    evidence_label_to_id: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

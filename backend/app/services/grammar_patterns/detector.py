@@ -62,6 +62,7 @@ class _GrammarRule:
     level_estimate: str
     steps: tuple[_StepMatcher, ...]
     openjlpt_key: str | None = None
+    exclude_next: _StepMatcher | None = None
 
 
 _TE_PARTICLE = _StepMatcher(surface_in=frozenset({"て", "で"}), pos_prefixes=("助詞",))
@@ -247,7 +248,23 @@ _CURATED_RULES: tuple[_GrammarRule, ...] = (
         function="come to be / action leading up to now",
         level_estimate="N4",
         openjlpt_key="〜てくる",
-        steps=(_TE_PARTICLE, _StepMatcher(lemma_in=frozenset({"くる", "来る"}))),
+        steps=(_TE_PARTICLE, _StepMatcher(lemma_in=frozenset({"くる", "来る"}), pos_prefixes=("動詞",))),
+        exclude_next=_StepMatcher(lemma_in=frozenset({"なさる", "くださる", "下さい"})),
+    ),
+    _GrammarRule(
+        pattern_id="n4_tara_conditional",
+        pattern="〜たら",
+        function="conditional: if / when (after action or state completes)",
+        level_estimate="N4",
+        openjlpt_key="〜たら",
+        steps=(
+            _StepMatcher(pos_prefixes=("動詞", "形容詞", "助動詞")),
+            _StepMatcher(
+                surface_in=frozenset({"たら", "だら"}),
+                lemma_in=frozenset({"た", "だ"}),
+                pos_prefixes=("助動詞",),
+            ),
+        ),
     ),
     _GrammarRule(
         pattern_id="n4_koto_ni_suru",
@@ -643,6 +660,9 @@ class GrammarPatternDetector:
                     matcher.matches(tok) for matcher, tok in zip(rule.steps, window, strict=True)
                 ):
                     continue
+                if rule.exclude_next is not None and (idx + step_count) < len(tokens):
+                    if rule.exclude_next.matches(tokens[idx + step_count]):
+                        continue
 
                 start_u16 = window[0].utterance_start_utf16
                 end_u16 = window[-1].utterance_end_utf16
