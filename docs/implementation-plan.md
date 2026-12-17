@@ -1,163 +1,108 @@
-# Implementation Plan — Milestones 0 and 1
+# Implementation Plan — Milestone 2
 
-> **Scope:** Milestone 0 (Project scaffold and local development) and Milestone 1 (Subtitle upload, parsing, offset-provenance contract, naive utterance assembly, persistence, and timestamp-free reading view with analysis placeholder).  
-> **Out of scope for this phase:** Milestones 2–6 (SudachiPy/JMdict/JLPT/frequency enrichment, sequence segmentation, real LLM contextual analysis/overlay caching, example corpus retrieval, hardening beyond M1).
-
----
-
-## 1. Architecture Non-Negotiables Checked
-
-Before implementation, this plan locks in `architecture.md` §0 and §6:
-
-1. **No timestamps in subtitle UI or public cue/utterance API responses:** `start_ms` and `end_ms` are stored on `SubtitleCue` in SQLite for ordering and future audio sync, and excluded from `GET /api/episodes/{id}/utterances`, `GET /api/utterances/{id}`, and all frontend reading components.
-2. **No LLM call per visible cue during upload:** Upload runs deterministic encoding detection, parsing, `raw_to_display` mapping, `deterministic_v1` utterance assembly, and lightweight token span mapping only.
-3. **Replaceable LLM adapter with deterministic mock:** `LLM_PROVIDER=mock` is the default in `.env.example`, powering a schema-valid `POST /api/analysis` smoke endpoint in M0/M1 without external API keys.
-4. **Text-span provenance (`§6`) in UTF-16 code units:**
-   - Every `SubtitleCue` preserves `raw_text` verbatim and stores `display_text` + versioned `raw_to_display_map` (`transform_version = "v1"`).
-   - Segments in `raw_to_display_map` track `(raw_start_utf16, raw_end_utf16, display_start_utf16, display_end_utf16, op)` where `op` is `keep`, `normalize_eol` (`\r\n`/`\r` → `\n`), or `strip` (SRT/VTT/ASS markup tags).
-   - Japanese text, full-width/half-width variants, emoji, supplementary-plane characters, and ZWJ sequences are preserved untouched in `display_text`, ensuring `raw → display → token → raw` round-trips losslessly.
-   - `Utterance` stores `cue_offset_map` in UTF-16 code units: `[{cue_id, utterance_start, utterance_end, cue_local_start, cue_local_end}]`.
-   - `TokenAnnotation` stores `display_start_utf16`, `display_end_utf16`, and `raw_span` back-references (`raw_start_utf16`, `raw_end_utf16`, `cue_id`).
-5. **Security & cleanup:** Uploaded files live in `data/uploads/` outside any public static directory, subtitle text is rendered as escaped text nodes (never raw HTML), and `DELETE /api/episodes/{id}` deletes the uploaded file, DB rows, and cached analysis records.
+> **Scope:** Milestone 2 ONLY — Japanese linguistic preprocessing (SudachiPy adapter), local JMdict dictionary lookup, OpenJLPT vocab/grammar lookup, Jiten anime-register frequency lookup, JLPT + frequency presentation filtering, furigana toggle, difficulty legend, keyboard token navigation, and screen-reader labels.  
+> **Out of scope:** Milestones 3–6 (sequence segmentation, real LLM contextual analysis/overlay caching, example corpus retrieval, hardening).
 
 ---
 
-## 2. Planned Repository Structure (Files and Modules)
+## 1. Architecture Non-Negotiables & Pre-Flight Findings
 
-```text
-.
-├── .env.example                                  # Env template with LLM_PROVIDER=mock default
-├── .gitignore                                    # Excludes .env, data/, .venv/, node_modules/, .next/, caches
-├── README.md                                     # macOS setup, run commands, env vars, local-only notes
-├── docs/
-│   ├── implementation-plan.md                    # This plan
-│   └── decisions.md                              # Architecture trade-offs / M1 tokenizer & runtime notes
-├── data/                                         # Gitignored runtime directory
-│   ├── uploads/                                  # Private raw subtitle files
-│   └── app.db                                    # SQLite database
-├── backend/
-│   ├── pyproject.toml                            # Backend dependencies & pytest config
-│   ├── requirements.txt                          # Pinned/compatible runtime & test dependencies
-│   ├── app/
-│   │   ├── __init__.py
-│   │   ├── main.py                               # FastAPI app, CORS, lifespan DB init, routers
-│   │   ├── core/
-│   │   │   ├── __init__.py
-│   │   │   ├── config.py                         # Pydantic settings (DATA_DIR, DATABASE_URL, LLM_PROVIDER, limits)
-│   │   │   └── utf16.py                          # UTF-16 code-unit length, slicing, and cp<->utf16 helpers
-│   │   ├── db/
-│   │   │   ├── __init__.py
-│   │   │   ├── base.py                           # SQLAlchemy DeclarativeBase
-│   │   │   └── session.py                        # SQLite engine, session dependency, init_db()
-│   │   ├── models/
-│   │   │   ├── __init__.py
-│   │   │   └── episode.py                        # Episode, SubtitleCue, Utterance, TokenAnnotation, ContextualAnalysis, UserSettings
-│   │   ├── schemas/
-│   │   │   ├── __init__.py
-│   │   │   ├── health.py                         # HealthResponse
-│   │   │   ├── episode.py                        # EpisodeCreate/Preview/Update/Detail, EncodingPreviewResponse
-│   │   │   ├── utterance.py                      # Public Utterance, CueOffsetMapItem, TokenSpan (NO timestamps)
-│   │   │   └── analysis.py                       # AnalysisRequest & schema-valid Mock/Core response for M0/M1 smoke
-│   │   ├── services/
-│   │   │   ├── __init__.py
-│   │   │   ├── subtitles/
-│   │   │   │   ├── __init__.py
-│   │   │   │   ├── encoding.py                   # BOM -> UTF-8 -> UTF-16 -> detector -> preview/manual choice
-│   │   │   │   ├── validator.py                  # Content-based SRT/VTT validation & size limits
-│   │   │   │   ├── parser.py                     # SRT/VTT parser handling all Stage 1 quirks
-│   │   │   │   └── raw_to_display.py             # Versioned raw->display transform + UTF-16 offset provenance map
-│   │   │   ├── utterances/
-│   │   │   │   ├── __init__.py
-│   │   │   │   └── assembler.py                  # deterministic_v1 cue->utterance grouping + UTF-16 cue_offset_map
-│   │   │   ├── japanese_nlp/
-│   │   │   │   ├── __init__.py
-│   │   │   │   ├── base.py                       # Replaceable TokenizerAdapter interface
-│   │   │   │   └── m1_basic_tokenizer.py         # Deterministic M1 Japanese span tokenizer (no external dict yet)
-│   │   │   ├── llm/
-│   │   │   │   ├── __init__.py
-│   │   │   │   ├── base.py                       # Replaceable LLMProvider interface
-│   │   │   │   └── mock_provider.py              # Deterministic MockProvider returning schema-valid analysis
-│   │   │   ├── analysis/
-│   │   │   │   ├── __init__.py
-│   │   │   │   └── smoke_service.py              # M0/M1 analysis smoke service + DB cache persistence
-│   │   │   └── episode_service.py                # Filename metadata guess, upload/preview orchestration, delete cleanup
-│   │   └── api/
-│   │       ├── __init__.py
-│   │       ├── router.py                         # Aggregates /api routes
-│   │       ├── health.py                         # GET /api/health
-│   │       ├── episodes.py                       # POST /api/episodes/preview, POST/GET/PATCH/DELETE /api/episodes, GET /utterances
-│   │       └── analysis.py                       # POST /api/analysis (M0/M1 smoke endpoint)
-│   └── tests/
-│       ├── conftest.py                           # Isolated temp SQLite DB, temp uploads dir, FastAPI TestClient
-│       ├── fixtures/
-│       │   ├── synthetic_jp.srt                  # Synthetic JP SRT (multi-line, tags, sentence spanning cues)
-│       │   └── synthetic_jp.vtt                  # Synthetic JP VTT (WEBVTT, NOTE, STYLE, settings, inline tags, spanning cues)
-│       ├── test_health_and_smoke.py              # M0 health + mock analysis smoke test
-│       ├── test_subtitle_parser.py               # Parser quirks + test_parser_stores_timestamps
-│       ├── test_offset_provenance.py             # test_offset_roundtrip_property + test_token_spans_align_in_display_text
-│       ├── test_utterance_assembly.py            # test_utterance_assembly_and_offset_map
-│       └── test_episodes_api.py                  # test_cue_api_no_timestamps, test_delete_episode_removes_timestamps_and_text, encoding & malformed upload tests
-└── frontend/
-    ├── package.json                              # Next.js, React, TypeScript, Tailwind CSS
-    ├── tsconfig.json                             # Strict TypeScript config
-    ├── next.config.ts                            # Next.js config (API proxy/env support)
-    ├── postcss.config.mjs                        # Tailwind PostCSS setup
-    ├── app/
-    │   ├── layout.tsx                            # Root layout & typography
-    │   ├── globals.css                           # Tailwind base styles
-    │   └── page.tsx                              # Main desktop-first 2-column companion workspace
-    ├── types/
-    │   └── api.ts                                # Typed models synced with FastAPI schemas (no timestamps on cues/utterances)
-    ├── lib/
-    │   ├── api.ts                                # Typed fetch client for /api/health, /api/episodes, /api/analysis
-    │   └── utf16.ts                              # UTF-16 span helpers aligned with backend provenance contract
-    ├── components/
-    │   ├── episode/
-    │   │   ├── EpisodeUpload.tsx                 # SRT/VTT upload, encoding preview/confirm, editable metadata guess
-    │   │   └── EpisodeList.tsx                   # Episode switcher + delete episode control
-    │   ├── subtitles/
-    │   │   ├── SubtitleReader.tsx                # Timestamp-free ordered utterance reader + empty/loading/error states
-    │   │   └── UtteranceLine.tsx                 # Single utterance display, clickable tokens/line selection, safe text rendering
-    │   └── analysis/
-    │       └── AnalysisPanel.tsx                 # M1 placeholder + M0 mock analysis smoke view + backend health indicator
-    └── tests/
-        └── SubtitleReader.test.tsx               # test_subtitle_reader_no_timecode_pattern
-```
+Verified on disk before planning:
+1. **SudachiPy (`0.7.0` + `sudachidict_core`)**: `Dictionary(dict="core").tokenizer()` returns Python codepoint character offsets (`m.begin()`, `m.end()`) on `display_text`.
+2. **JMdict simplified JSON**: `backend/data/dictionaries/jmdict-eng-3.6.2.json` (`219,524` words; keys `id`, `kanji`, `kana`, `sense`; no embedded JLPT tags on senses).
+3. **OpenJLPT JSON** (canonical; `openglpt.sqlite` is 0 bytes and ignored):
+   - `vocab/n{1..5}.json` (`word`, `reading`, `meanings`, `level`, `examples`)
+   - `grammar/n{1..5}.json` (`pattern`, `level`, `meaning`, `formation`, `examples`, `tags`)
+   - `kanji/n{1..5}.json` (`character`, `freq`, `grade`, `kunyomi`, `level`, `meanings`, `onyomi`, `strokes`)
+4. **Anime frequency CSV**: `backend/data/frequency/jiten-anime-frequency.csv` (`473,731` rows; columns `Word`, `Form`, `Rank`).
+
+Contract lock-ins (`architecture.md` §0, §5 Stage 3, §6, §8):
+- **No timestamps/timecodes** in `GET /api/episodes/{id}/utterances`, `GET /api/utterances/{id}`, `GET /api/dictionary/lookup`, or any reading UI component.
+- **No LLM calls during upload or display toggling:** tokenization, JLPT tagging, frequency lookup, grammar pattern detection, furigana toggle, JLPT level filtering, and "show all annotations" are 100% deterministic.
+- **UTF-16 provenance (`§6`)**: SudachiPy codepoint offsets `(m.begin(), m.end())` → `display_text` UTF-16 offsets via `cp_span_to_utf16` → verified via `slice_utf16` → mapped to `raw_span` UTF-16 via `map_display_span_to_raw`. If slice/span alignment fails, emit `alignment="unreliable"` instead of dropping or mis-highlighting.
+- **JLPT + frequency display rule (`§8.1`)**:
+  - Above learner's JLPT level AND `frequency_rank <= threshold` (default `2000`, configurable) → labelled `"common in speech"` and **not colour-flagged** by default.
+  - Above learner's JLPT level AND NOT in top-N → colour-flagged (**amber** for 1 level above, **red** for 2+ levels above), always paired with text/tooltip/ARIA labels (never colour-only).
+  - At or below learner's level → suppressed by default (shown when `"Show all annotations"` is enabled).
+  - Unknown → `"unclassified"` with neutral dotted underline (never fabricated).
+  - Grammar JLPT → `confidence: "low"` and rendered on a **separate visual scale** from vocabulary difficulty.
 
 ---
 
-## 3. Planned Dependencies & Environment Notes
+## 2. Planned Files & Modules to Create or Modify
 
-### Backend (Python 3.15.2 detected)
-Every added dependency and its reason:
-- `fastapi` + `uvicorn[standard]`: REST API framework and ASGI server (`architecture.md` §3).
-- `pydantic` + `pydantic-settings`: Request/response schema validation and `.env` configuration.
-- `sqlalchemy`: SQLite 2.x ORM and persistence (`architecture.md` §3).
-- `python-multipart`: Required by FastAPI for `.srt`/`.vtt` `UploadFile` handling.
-- `charset-normalizer`: Fallback encoding detection for Shift_JIS/CP932/EUC-JP/ISO-2022-JP subtitles when BOM/UTF-8/UTF-16 fail (`architecture.md` §4.1).
-- `pytest` + `httpx`: Backend test runner and FastAPI `TestClient` transport.
-- `hypothesis`: Property-based testing for `test_offset_roundtrip_property` (`creation.md` M1).
+### Documentation
+- `docs/implementation-plan.md` — This M2 plan.
+- `docs/decisions.md` — Add M2 decisions (JMdict lazy/cached index, OpenJLPT schema mapping, `SudachiTokenizerAdapter` split mode & reading normalization).
+- `backend/data/jlpt/README.md` — Document verified OpenJLPT JSON schemas (`vocab`, `grammar`, `kanji`) and CC BY-SA 4.0 / EDRDG / Jonathan Waller / Tatoeba attribution from `NOTICE.md`.
 
-### Frontend (Runtime Check Note)
-- Planned stack: **Next.js (App Router) + React + TypeScript + Tailwind CSS** (`architecture.md` §3), plus **Vitest + React Testing Library** (or Deno test runner if Deno is used) for `test_subtitle_reader_no_timecode_pattern`.
-- **Local environment observation:** `python3` (`3.15.2`) and `deno` (`2.9.8`, with TypeScript `6.0.3`) are installed, while `node` and `npm` were not found on `PATH`.
-- Before installing frontend packages, please confirm whether you would like me to:
-  1. Install `node` (e.g. via Homebrew) so Next.js + `tsc --noEmit` + Vitest run natively with `npm`, **or**
-  2. Run the Next.js/TypeScript toolchain via `deno` (`deno install` / `deno check` / `deno task`), if you prefer not to install Node.js globally.
+### Backend (`backend/`)
+- `pyproject.toml` & `requirements.txt`:
+  - Add `sudachipy>=0.6.8,<1.0.0` and `sudachidict-core>=20240000` (already installed in `backend/.venv`, documented in handoff).
+- `app/core/config.py`:
+  - Add configurable paths/defaults for dictionary JSON, OpenJLPT JSON dir, frequency CSV, and `default_frequency_suppress_threshold = 2000`.
+- `app/services/japanese_nlp/`:
+  - `base.py` — Extend `TokenSpan` dataclass (`reading_hiragana`, `conjugation`, `alignment`) while preserving `TokenizerAdapter` interface.
+  - `sudachi_tokenizer.py` — **`SudachiTokenizerAdapter(TokenizerAdapter)`** replacing `M1BasicTokenizer` as the default adapter (`SplitMode.C`, `dictionary_form`, katakana→hiragana `reading_form`, POS, inflection form, UTF-16 offset conversion, and strict alignment verification flagging `"unreliable"` on mismatch).
+  - Keep `m1_basic_tokenizer.py` decoupled/unused by default (not coupled to `SudachiTokenizerAdapter`).
+- `app/services/jlpt/`:
+  - `__init__.py`
+  - `service.py` — **`JLPTService`** loading all 15 OpenJLPT JSON files once into memory at startup (`vocab` keyed by `(word, reading)` and `word`, `grammar` patterns, dataset version/source metadata). Resolves sense-level when supported, otherwise lemma-level, otherwise `"unclassified"`.
+- `app/services/frequency/`:
+  - `__init__.py`
+  - `service.py` — **`FrequencyService`** loading `jiten-anime-frequency.csv` once into memory (`by_word_form` and `by_word` min rank, plus `frequency_percentile` computed against `max_rank`).
+- `app/services/dictionary/`:
+  - `__init__.py`
+  - `service.py` — **`DictionaryService`** loading `jmdict-eng-*.json` lazily/once into an in-memory lemma/reading lookup index with EDRDG attribution/licence metadata (`senses`, `pos`, `kanji`, `kana`, `is_common`, `jmdict_id`), plus `lookup(query, reading=None, limit=10)` attaching JLPT & frequency metadata.
+- `app/services/grammar_patterns/`:
+  - `__init__.py`
+  - `detector.py` — **`GrammarPatternDetector`** matching curated patterns and OpenJLPT grammar entries against tokenized utterances, always emitting `confidence="low"` and UTF-16 spans.
+- `app/services/episode_service.py`:
+  - Wire `SudachiTokenizerAdapter`, `JLPTService`, `FrequencyService`, `DictionaryService` (entry ID / sense-level JLPT check without embedding senses), and `GrammarPatternDetector` into upload preprocessing (`nlp_version = "sudachi_core_v1"`).
+- `app/models/episode.py` & `app/schemas/`:
+  - `schemas/utterance.py`: Add `conjugation`, `jlpt_confidence`, `jlpt_sense_id`, `frequency_percentile`, `dictionary_entry_id` to `TokenOut`, and `grammar_matches: list[GrammarMatchOut]` to `UtteranceOut` (still **no** embedded dictionary senses and **no** timestamps).
+  - `schemas/dictionary.py`: `DictionaryLookupResponse` (`entries`, `attribution`, `licence`, `dataset_version`).
+  - `schemas/settings.py`: `UserSettingsOut`, `UserSettingsUpdate` (`jlpt_level`, `furigana_enabled`, `show_all_annotations`, `frequency_suppress_threshold`, `preferred_translation_language`, `companion_mode_default`).
+- `app/api/`:
+  - `dictionary.py` — `GET /api/dictionary/lookup`
+  - `settings.py` — `GET /api/settings`, `PATCH /api/settings`
+  - `router.py` — Register `/api/dictionary` and `/api/settings`.
+
+### Frontend (`frontend/`)
+- `types/api.ts`:
+  - Sync `TokenSpan` (adding `conjugation`, `jlpt_confidence`, `jlpt_sense_id`, `frequency_percentile`, `dictionary_entry_id`), `Utterance` (`grammar_matches`), `DictionaryLookupResponse`, and `UserSettings`.
+- `lib/api.ts`:
+  - Add `lookupDictionary(query, reading?)`, `fetchSettings()`, `updateSettings(payload)`.
+- `lib/difficulty.ts`:
+  - Pure presentation logic implementing `architecture.md` §8 (`getTokenDisplayAnnotation(token, settings)` → `suppressed | common_in_speech | one_above | two_plus_above | unclassified` + screen-reader label + visual CSS tokens).
+- `components/subtitles/`:
+  - `DifficultyLegend.tsx` — Always-visible legend for vocabulary difficulty colours, common-in-speech badge, unclassified dotted underline, and separate grammar pattern scale.
+  - `JlptSettings.tsx` — JLPT N5–N1 selector, `"Show all annotations"` toggle, configurable frequency suppression threshold (`default 2000`), and `FuriganaToggle` (pure display toggle, zero LLM calls).
+  - `UtteranceLine.tsx` — Token-level click handling, `<ruby>`/`<rt>` furigana rendering when enabled, JLPT+frequency visual styling (never colour-only), separate grammar pattern indicators, arrow-key token navigation (`ArrowLeft`/`ArrowRight`), and screen-reader `aria-label`s.
+  - `SubtitleReader.tsx` — Integrates `DifficultyLegend`, `JlptSettings`, and `j`/`k`/`ArrowUp`/`ArrowDown` utterance navigation + token arrow navigation.
+- `components/analysis/AnalysisPanel.tsx`:
+  - On token click, fetches and renders live local JMdict senses from `GET /api/dictionary/lookup` (with EDRDG attribution, JLPT estimate + confidence, anime frequency rank/percentile + `"common in speech"` badge) alongside the existing M1 mock contextual analysis section.
+- `app/page.tsx`:
+  - Loads & updates `UserSettings` (`GET`/`PATCH /api/settings`), wires `JlptSettings`, `FuriganaToggle`, and dictionary lookup on token selection.
 
 ---
 
-## 4. Verification Plan for M0 + M1
+## 3. Verification Plan (M1 Regressions + M2 Tests)
 
-All 7 tests from `creation.md` §11 will exist and be verified before handoff:
-1. `test_parser_stores_timestamps` (`backend/tests/test_subtitle_parser.py`)
-2. `test_cue_api_no_timestamps` (`backend/tests/test_episodes_api.py`)
-3. `test_subtitle_reader_no_timecode_pattern` (`frontend/tests/SubtitleReader.test.tsx`)
-4. `test_offset_roundtrip_property` (`backend/tests/test_offset_provenance.py`)
-5. `test_token_spans_align_in_display_text` (`backend/tests/test_offset_provenance.py`)
-6. `test_utterance_assembly_and_offset_map` (`backend/tests/test_utterance_assembly.py`)
-7. `test_delete_episode_removes_timestamps_and_text` (`backend/tests/test_episodes_api.py`)
-
-Checks to run before handoff:
-- `pytest` in `backend/`
-- Frontend TypeScript typecheck (`tsc --noEmit` / `deno check`) and frontend test runner for `test_subtitle_reader_no_timecode_pattern`.
+- **Backend `pytest`**:
+  - All 7 M1 contract/provenance tests continue to pass (including `test_offset_roundtrip_property` with `SudachiTokenizerAdapter`, `test_cue_api_no_timestamps`, `test_token_spans_align_in_display_text`, etc.).
+  - New M2 tests in `backend/tests/test_m2_nlp_and_jlpt.py`:
+    - `test_tokenizer_offsets_on_fixture`
+    - `test_tokenizer_misalignment_flag`
+    - `test_jlpt_lookup_per_level`
+    - `test_jlpt_unknown`
+    - `test_frequency_lookup`
+    - `test_grammar_confidence_low`
+    - Plus dictionary lookup & settings API tests.
+- **Frontend `npm run typecheck`, `npm run test`, `npm run build`**:
+  - Existing `test_subtitle_reader_no_timecode_pattern` passes.
+  - New M2 frontend tests (`frontend/tests/DifficultyAndFurigana.test.tsx`):
+    - `test_common_in_speech_suppression`
+    - `test_above_level_flagged`
+    - `test_furigana_no_generation`
+    - Plus accessibility (`aria-label`) and `DifficultyLegend` presence check.
