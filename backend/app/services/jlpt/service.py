@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from typing import Literal
 
-from app.services.japanese_nlp.kana import katakana_to_hiragana
+from app.services.japanese_nlp.kana import is_kana_only, katakana_to_hiragana
 
 JLPT_LEVELS_ASC = ("N5", "N4", "N3", "N2", "N1")
 PAREN_NOTE_RE = re.compile(r"\s*[（(][^）)]*[）)]")
@@ -75,6 +75,7 @@ class JLPTService:
         self.jlpt_json_dir = jlpt_json_dir
         self._vocab_by_word_reading: dict[tuple[str, str], str] = {}
         self._vocab_by_word: dict[str, str] = {}
+        self._vocab_by_reading: dict[str, str] = {}
         self._grammar_entries: list[OpenJLPTGrammarEntry] = []
         self._kanji_by_char: dict[str, dict] = {}
         self._load()
@@ -100,6 +101,9 @@ class JLPTService:
                         for r in readings:
                             self._vocab_by_word_reading.setdefault((word, r), item_level)
                             self._vocab_by_word_reading.setdefault((hira_word, r), item_level)
+                            self._vocab_by_reading.setdefault(r, item_level)
+                    for r in readings:
+                        self._vocab_by_reading.setdefault(r, item_level)
 
             grammar_path = self.jlpt_json_dir / "grammar" / fname
             if grammar_path.exists():
@@ -136,33 +140,62 @@ class JLPTService:
         lemma: str,
         reading: str | None = None,
         surface: str | None = None,
+        normalized_form: str | None = None,
     ) -> JLPTLookupResult:
         hira_reading = katakana_to_hiragana(reading) if reading else None
+        hira_lemma = katakana_to_hiragana(lemma)
 
+        def _hit(lvl: str) -> JLPTLookupResult:
+            return JLPTLookupResult(
+                level=lvl,
+                confidence="medium",
+                sense_id=None,
+                source=self.dataset_version,
+            )
+
+        # 1. Exact (word, reading) match on lemma / normalized_form
         if hira_reading:
-            for term in (lemma, surface):
-                if not term:
-                    continue
-                lvl = self._vocab_by_word_reading.get((term, hira_reading))
-                if lvl:
-                    return JLPTLookupResult(
-                        level=lvl,
-                        confidence="medium",
-                        sense_id=None,
-                        source=self.dataset_version,
-                    )
+            lvl = self._vocab_by_word_reading.get((lemma, hira_reading))
+            if lvl:
+                return _hit(lvl)
+        if normalized_form and is_kana_only(lemma):
+            lvl = self._vocab_by_word_reading.get((normalized_form, hira_lemma))
+            if lvl:
+                return _hit(lvl)
+        if normalized_form and hira_reading:
+            lvl = self._vocab_by_word_reading.get((normalized_form, hira_reading))
+            if lvl:
+                return _hit(lvl)
 
-        for term in (lemma, surface, katakana_to_hiragana(lemma)):
+        # 2. Exact word match on lemma / normalized_form
+        for term in (lemma, hira_lemma, normalized_form):
             if not term:
                 continue
             lvl = self._vocab_by_word.get(term)
             if lvl:
-                return JLPTLookupResult(
-                    level=lvl,
-                    confidence="medium",
-                    sense_id=None,
-                    source=self.dataset_version,
-                )
+                return _hit(lvl)
+
+        # 3. Reading match when lemma is kana (e.g. Sudachi kana lemma ひらく -> 開く N4)
+        if is_kana_only(lemma):
+            lvl = self._vocab_by_reading.get(hira_lemma)
+            if lvl:
+                return _hit(lvl)
+
+        # 4. Fallback to surface / reading
+        if surface and hira_reading:
+            lvl = self._vocab_by_word_reading.get((surface, hira_reading))
+            if lvl:
+                return _hit(lvl)
+        if surface:
+            lvl = self._vocab_by_word.get(surface) or self._vocab_by_word.get(
+                katakana_to_hiragana(surface)
+            )
+            if lvl:
+                return _hit(lvl)
+        if hira_reading:
+            lvl = self._vocab_by_reading.get(hira_reading)
+            if lvl:
+                return _hit(lvl)
 
         return JLPTLookupResult(
             level="unclassified",

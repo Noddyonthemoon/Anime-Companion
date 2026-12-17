@@ -16,6 +16,7 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
   const [seasonNumber, setSeasonNumber] = useState("");
   const [episodeNumber, setEpisodeNumber] = useState("");
   const [displayTitle, setDisplayTitle] = useState("");
+  const [skipSequenceContext, setSkipSequenceContext] = useState(false);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,6 +80,7 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
         episodeNumber: episodeNumber.trim() ? Number(episodeNumber) : null,
         displayTitle: displayTitle.trim() || null,
         encoding: selectedEncoding || undefined,
+        skipSequenceContext,
       });
       onUploaded(created);
       setFile(null);
@@ -87,6 +89,7 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
       setSeasonNumber("");
       setEpisodeNumber("");
       setDisplayTitle("");
+      setSkipSequenceContext(false);
     } catch (err) {
       if (err instanceof ApiError && typeof err.detail === "object" && err.detail !== null) {
         const detailObj = err.detail as { code?: string; preview?: EncodingPreviewResponse };
@@ -231,6 +234,16 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
                 ))}
             </div>
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={skipSequenceContext}
+              onChange={(e) => setSkipSequenceContext(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <span>Skip sequence context (save tokens; reading &amp; NLP still work)</span>
+          </label>
 
           <button
             type="submit"

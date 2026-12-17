@@ -4,23 +4,33 @@ import React from "react";
 import { DEFAULT_USER_SETTINGS } from "../../lib/difficulty";
 import type {
   SelectionTarget,
+  SequenceBoundaryAdjustRequest,
+  SequenceContext,
   UserSettings,
   UserSettingsUpdate,
   Utterance,
 } from "../../types/api";
 import { DifficultyLegend } from "./DifficultyLegend";
 import { JlptSettings } from "./JlptSettings";
+import { SequenceNavBar } from "./SequenceNavBar";
 import { UtteranceLine } from "./UtteranceLine";
 
 interface SubtitleReaderProps {
   episodeId: string | null;
   episodeTitle: string | null;
   utterances: Utterance[];
+  sequences?: SequenceContext[];
+  sequenceStatus?: string;
+  activeSequenceIndex?: number;
+  sequenceBusy?: boolean;
   isLoading: boolean;
   error: string | null;
   selectedSelection: SelectionTarget | null;
   settings?: UserSettings;
   onUpdateSettings?: (patch: UserSettingsUpdate) => void;
+  onSelectSequence?: (index: number) => void;
+  onGenerateSequenceContext?: (options?: { skipSequenceContext?: boolean; force?: boolean }) => void;
+  onAdjustBoundary?: (payload: SequenceBoundaryAdjustRequest) => void;
   onSelect: (target: SelectionTarget) => void;
 }
 
@@ -28,11 +38,18 @@ export function SubtitleReader({
   episodeId,
   episodeTitle,
   utterances,
+  sequences = [],
+  sequenceStatus = "pending",
+  activeSequenceIndex = 0,
+  sequenceBusy = false,
   isLoading,
   error,
   selectedSelection,
   settings = DEFAULT_USER_SETTINGS,
   onUpdateSettings,
+  onSelectSequence,
+  onGenerateSequenceContext,
+  onAdjustBoundary,
   onSelect,
 }: SubtitleReaderProps) {
   function handleReaderKeyDown(event: React.KeyboardEvent<HTMLElement>) {
@@ -135,6 +152,12 @@ export function SubtitleReader({
     );
   }
 
+  const utterancesById = new Map(utterances.map((u) => [u.id, u]));
+  const hasGroupedSequences = sequences.length > 0;
+  const activeSequence = hasGroupedSequences
+    ? sequences[Math.max(0, Math.min(sequences.length - 1, activeSequenceIndex))]
+    : null;
+
   return (
     <section
       aria-label="Subtitle reader"
@@ -155,6 +178,17 @@ export function SubtitleReader({
         </span>
       </div>
 
+      <SequenceNavBar
+        sequences={sequences}
+        activeSequenceIndex={activeSequenceIndex}
+        sequenceStatus={sequenceStatus}
+        isBusy={sequenceBusy}
+        selectedSelection={selectedSelection}
+        onSelectSequence={onSelectSequence ?? (() => {})}
+        onGenerateSequenceContext={onGenerateSequenceContext}
+        onAdjustBoundary={onAdjustBoundary}
+      />
+
       {onUpdateSettings && (
         <JlptSettings settings={settings} onChange={onUpdateSettings} />
       )}
@@ -164,28 +198,88 @@ export function SubtitleReader({
         frequencyThreshold={settings.frequency_suppress_threshold}
       />
 
-      <div className="space-y-2.5">
-        {utterances.map((utt) => (
-          <UtteranceLine
-            key={utt.id}
-            episodeId={episodeId}
-            utterance={utt}
-            isSelected={selectedSelection?.utterance.id === utt.id}
-            selectedTokenId={
-              selectedSelection?.utterance.id === utt.id
-                ? (selectedSelection.token?.id ?? null)
-                : null
+      {hasGroupedSequences ? (
+        <div className="space-y-3">
+          {sequences.map((seq, seqIdx) => {
+            const seqUtterances = seq.utterance_ids
+              .map((uid) => utterancesById.get(uid))
+              .filter((u): u is Utterance => u !== undefined);
+            if (seqUtterances.length === 0) {
+              return null;
             }
-            selectedGrammarPatternId={
-              selectedSelection?.utterance.id === utt.id
-                ? (selectedSelection.grammarMatch?.pattern_id ?? null)
-                : null
-            }
-            settings={settings}
-            onSelect={onSelect}
-          />
-        ))}
-      </div>
+            const isActiveSeq = activeSequence?.sequence_id === seq.sequence_id;
+            return (
+              <div
+                key={seq.sequence_id}
+                data-sequence-id={seq.sequence_id}
+                aria-label={`Sequence ${seqIdx + 1}: ${seq.topic}`}
+                className={`rounded-2xl border p-2.5 space-y-2 transition-colors ${
+                  isActiveSeq
+                    ? "border-indigo-200 bg-indigo-50/20"
+                    : "border-slate-200/80 bg-slate-100/40"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-0.5 text-[11px] text-slate-600">
+                  <button
+                    type="button"
+                    onClick={() => onSelectSequence?.(seqIdx)}
+                    className="font-semibold text-slate-700 hover:text-indigo-700 text-left"
+                  >
+                    Sequence {seqIdx + 1} · {seq.topic}
+                  </button>
+                  <span className="text-slate-500">
+                    {seqUtterances.length} utterances · {seq.register}
+                  </span>
+                </div>
+
+                {seqUtterances.map((utt) => (
+                  <UtteranceLine
+                    key={utt.id}
+                    episodeId={episodeId}
+                    utterance={utt}
+                    isSelected={selectedSelection?.utterance.id === utt.id}
+                    selectedTokenId={
+                      selectedSelection?.utterance.id === utt.id
+                        ? (selectedSelection.token?.id ?? null)
+                        : null
+                    }
+                    selectedGrammarPatternId={
+                      selectedSelection?.utterance.id === utt.id
+                        ? (selectedSelection.grammarMatch?.pattern_id ?? null)
+                        : null
+                    }
+                    settings={settings}
+                    onSelect={onSelect}
+                  />
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {utterances.map((utt) => (
+            <UtteranceLine
+              key={utt.id}
+              episodeId={episodeId}
+              utterance={utt}
+              isSelected={selectedSelection?.utterance.id === utt.id}
+              selectedTokenId={
+                selectedSelection?.utterance.id === utt.id
+                  ? (selectedSelection.token?.id ?? null)
+                  : null
+              }
+              selectedGrammarPatternId={
+                selectedSelection?.utterance.id === utt.id
+                  ? (selectedSelection.grammarMatch?.pattern_id ?? null)
+                  : null
+              }
+              settings={settings}
+              onSelect={onSelect}
+            />
+          ))}
+        </div>
+      )}
     </section>
   );
 }

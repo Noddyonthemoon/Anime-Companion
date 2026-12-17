@@ -31,6 +31,13 @@ class Settings(BaseSettings):
     utterance_max_gap_ms: int = 500
     utterance_max_cues: int = 3
 
+    segmentation_version: str = "seg_v1"
+    sequence_prompt_version: str = "seq_prompt_v1"
+    sequence_schema_version: str = "seq_schema_v1"
+    sequence_batch_size: int = 8
+    sequence_max_gap_ms: int = 4000
+    sequence_max_utterances: int = 12
+
     llm_provider: str = "mock"
     llm_model: str = "mock-companion-v1"
     llm_api_key: SecretStr | None = None

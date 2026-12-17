@@ -17,6 +17,7 @@ class TokenSpan:
     display_start_utf16: int
     display_end_utf16: int
     alignment: Literal["ok", "unreliable"]
+    normalized_form: str | None = None
 
     @property
     def reading_hiragana(self) -> str | None:

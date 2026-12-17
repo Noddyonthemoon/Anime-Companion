@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import time
+
+from app.core.utf16 import utf16_len
 from app.schemas.analysis import (
     AnalysisRequest,
     AnalysisResponse,
@@ -11,8 +15,34 @@ from app.schemas.analysis import (
     SelectionInfo,
     SpanUtf16,
 )
-from app.services.llm.base import LLMProvider
-from app.core.utf16 import utf16_len
+from app.services.llm.base import (
+    BaseGroupSummary,
+    LLMProvider,
+    LLMUsageStats,
+    SequenceInputItem,
+)
+
+
+def _infer_register_and_tone(texts: list[str]) -> tuple[str, list[str], list[str]]:
+    joined = " ".join(texts)
+    register = "polite" if ("ます" in joined or "です" in joined or "ください" in joined) else "casual"
+
+    tone: list[str] = []
+    progression: list[str] = []
+    if "？" in joined or "?" in joined or "かな" in joined:
+        tone.append("inquisitive")
+        progression.append("questioning")
+    if "！" in joined or "!" in joined:
+        tone.append("emphatic")
+        progression.append("emphasis")
+    if "仕方ない" in joined or "でも" in joined or "けど" in joined:
+        tone.append("reflective")
+        progression.append("qualification")
+    if not tone:
+        tone.append("conversational")
+    if not progression:
+        progression.append("exchange")
+    return register, tone, progression
 
 
 class MockProvider(LLMProvider):
@@ -100,4 +130,113 @@ class MockProvider(LLMProvider):
                 "Mock analysis mode (LLM_PROVIDER=mock). "
                 "Full contextual explanation and corpus retrieval arrive in Milestones 4–5."
             ),
+        )
+
+    def review_base_groups(
+        self,
+        groups: list[BaseGroupSummary],
+        prompt_text: str,
+        repair_instruction: str | None = None,
+    ) -> tuple[str, LLMUsageStats]:
+        t0 = time.perf_counter()
+        reviewed: list[dict] = []
+        idx = 0
+        while idx < len(groups):
+            curr = groups[idx]
+            # Merge a trailing tiny 1-utterance group into its neighbour when temporal gap is small
+            if (
+                idx + 1 < len(groups)
+                and len(curr.utterance_ids) == 1
+                and len(groups[idx + 1].utterance_ids) == 1
+                and (groups[idx + 1].gap_before_ms is not None and groups[idx + 1].gap_before_ms <= 2500)
+            ):
+                nxt = groups[idx + 1]
+                reviewed.append(
+                    {
+                        "base_group_ids": [curr.base_group_id, nxt.base_group_id],
+                        "label": "Mock-merged short exchange",
+                    }
+                )
+                idx += 2
+            else:
+                reviewed.append(
+                    {
+                        "base_group_ids": [curr.base_group_id],
+                        "label": None,
+                    }
+                )
+                idx += 1
+
+        payload = json.dumps({"groups": reviewed}, ensure_ascii=False)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        prompt_tokens = max(1, len(prompt_text) // 4)
+        completion_tokens = max(1, len(payload) // 4)
+        return payload, LLMUsageStats(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            latency_ms=round(elapsed_ms, 2),
+        )
+
+    def generate_sequence_contexts_batch(
+        self,
+        items: list[SequenceInputItem],
+        prompt_text: str,
+        repair_instruction: str | None = None,
+    ) -> tuple[str, LLMUsageStats]:
+        t0 = time.perf_counter()
+        contexts: list[dict] = []
+        for item in items:
+            texts = [text.replace("\n", " ").strip() for _, text in item.utterances]
+            snippet = texts[0][:42] + ("…" if len(texts[0]) > 42 else "") if texts else ""
+            register, tone, progression = _infer_register_and_tone(texts)
+
+            unknowns = ["physical location", "visual actions"]
+            if item.speaker_attribution == "unavailable":
+                unknowns.append("speaker identities")
+
+            topic = item.suggested_label or f"Dialogue exchange ({len(item.utterance_ids)} utterances)"
+            summary = (
+                f"Subtitle sequence covering {len(item.utterance_ids)} utterance(s): 「{snippet}」."
+                if snippet
+                else f"Subtitle sequence covering {len(item.utterance_ids)} utterance(s)."
+            )
+
+            contexts.append(
+                {
+                    "sequence_id": item.sequence_id,
+                    "utterance_ids": list(item.utterance_ids),
+                    "summary": summary,
+                    "topic": topic,
+                    "participants": list(item.participants) if item.participants is not None else None,
+                    "speaker_attribution": item.speaker_attribution,
+                    "turn_order": list(item.turn_order),
+                    "setting": {
+                        "value": None,
+                        "evidence": "not available from subtitles",
+                    },
+                    "tone": tone,
+                    "register": register,
+                    "emotional_progression": progression,
+                    "inferences": [
+                        {
+                            "claim": f"Utterance uses {register} phrasing in the quoted subtitle line.",
+                            "confidence": "low",
+                            "evidence_utterance_ids": [item.utterance_ids[0]],
+                        }
+                    ],
+                    "unknowns": unknowns,
+                    "confidence": "low",
+                }
+            )
+
+        payload = json.dumps({"sequences": contexts}, ensure_ascii=False)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        prompt_tokens = max(1, len(prompt_text) // 4)
+        completion_tokens = max(1, len(payload) // 4)
+        return payload, LLMUsageStats(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            latency_ms=round(elapsed_ms, 2),
         )

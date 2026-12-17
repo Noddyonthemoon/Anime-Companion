@@ -1,108 +1,122 @@
-# Implementation Plan — Milestone 2
+# Implementation Plan — Milestone 3
 
-> **Scope:** Milestone 2 ONLY — Japanese linguistic preprocessing (SudachiPy adapter), local JMdict dictionary lookup, OpenJLPT vocab/grammar lookup, Jiten anime-register frequency lookup, JLPT + frequency presentation filtering, furigana toggle, difficulty legend, keyboard token navigation, and screen-reader labels.  
-> **Out of scope:** Milestones 3–6 (sequence segmentation, real LLM contextual analysis/overlay caching, example corpus retrieval, hardening).
+> **Scope:** Milestone 3 ONLY — Hybrid sequence segmentation (deterministic base grouping + bounded LLM merge/relabel review), batched structured `SequenceContext` generation, versioned `segmentation_hash` & cache invalidation, `"skip sequence context"` mode, manual boundary adjustment, `GET /api/episodes/{id}/contexts`, episode status pipeline updates, and subtle sequence grouping + summary navigation in the frontend.  
+> **Out of scope:** Milestones 4–6 (real two-tier contextual explanation engine + core/overlay caching, example corpus retrieval, final hardening).
 
 ---
 
-## 1. Architecture Non-Negotiables & Pre-Flight Findings
+## 1. Architecture Non-Negotiables & Contract Lock-Ins
 
-Verified on disk before planning:
-1. **SudachiPy (`0.7.0` + `sudachidict_core`)**: `Dictionary(dict="core").tokenizer()` returns Python codepoint character offsets (`m.begin()`, `m.end()`) on `display_text`.
-2. **JMdict simplified JSON**: `backend/data/dictionaries/jmdict-eng-3.6.2.json` (`219,524` words; keys `id`, `kanji`, `kana`, `sense`; no embedded JLPT tags on senses).
-3. **OpenJLPT JSON** (canonical; `openglpt.sqlite` is 0 bytes and ignored):
-   - `vocab/n{1..5}.json` (`word`, `reading`, `meanings`, `level`, `examples`)
-   - `grammar/n{1..5}.json` (`pattern`, `level`, `meaning`, `formation`, `examples`, `tags`)
-   - `kanji/n{1..5}.json` (`character`, `freq`, `grade`, `kunyomi`, `level`, `meanings`, `onyomi`, `strokes`)
-4. **Anime frequency CSV**: `backend/data/frequency/jiten-anime-frequency.csv` (`473,731` rows; columns `Word`, `Form`, `Rank`).
+Per `architecture.md` (§0, §5 Stage 4, §6, §10, §11) and `creation.md` (Milestone 3):
 
-Contract lock-ins (`architecture.md` §0, §5 Stage 3, §6, §8):
-- **No timestamps/timecodes** in `GET /api/episodes/{id}/utterances`, `GET /api/utterances/{id}`, `GET /api/dictionary/lookup`, or any reading UI component.
-- **No LLM calls during upload or display toggling:** tokenization, JLPT tagging, frequency lookup, grammar pattern detection, furigana toggle, JLPT level filtering, and "show all annotations" are 100% deterministic.
-- **UTF-16 provenance (`§6`)**: SudachiPy codepoint offsets `(m.begin(), m.end())` → `display_text` UTF-16 offsets via `cp_span_to_utf16` → verified via `slice_utf16` → mapped to `raw_span` UTF-16 via `map_display_span_to_raw`. If slice/span alignment fails, emit `alignment="unreliable"` instead of dropping or mis-highlighting.
-- **JLPT + frequency display rule (`§8.1`)**:
-  - Above learner's JLPT level AND `frequency_rank <= threshold` (default `2000`, configurable) → labelled `"common in speech"` and **not colour-flagged** by default.
-  - Above learner's JLPT level AND NOT in top-N → colour-flagged (**amber** for 1 level above, **red** for 2+ levels above), always paired with text/tooltip/ARIA labels (never colour-only).
-  - At or below learner's level → suppressed by default (shown when `"Show all annotations"` is enabled).
-  - Unknown → `"unclassified"` with neutral dotted underline (never fabricated).
-  - Grammar JLPT → `confidence: "low"` and rendered on a **separate visual scale** from vocabulary difficulty.
+1. **Zero timestamps in public APIs & UI (`§0` Rule 1, `§11`):**
+   - `start_ms` / `end_ms` are used **internally** during deterministic base grouping and NEVER serialized into `GET /api/episodes/{id}/contexts`, `GET /api/episodes/{id}/utterances`, `GET /api/utterances/{id}`, or any frontend component.
+2. **Utterance-linked sequences (`§0` Rule 7, `§5` Stage 4):**
+   - `SequenceContext` links strictly to ordered `utterance_ids` (never `cue_ids`).
+   - After successful segmentation, every utterance in an episode belongs to **exactly one** primary sequence (`Utterance.sequence_id`).
+   - Edge cases: a **0-utterance** episode yields `0` sequences (`sequence_status = "ready"` or `"skipped"`); a **1-utterance** episode yields `1` sequence linked to that utterance.
+3. **Hybrid segmentation, made stable (`§5` Stage 4):**
+   - **Step 1 (Deterministic base grouping):** Group consecutive utterances using internal temporal gaps (`sequence_max_gap_ms`), cue order, sentence-final punctuation, and bounded group size (`sequence_max_utterances`). Never call the LLM for the initial split.
+   - **Step 2 (Bounded LLM review):** The LLM may only **MERGE** adjacent base groups or **RELABEL** them — it may **never** freely split a base group. Any invalid split output from the LLM is rejected by strict validation.
+   - **Stability & `segmentation_hash` inputs:** Store `segmentation_version` and `segmentation_hash` computed as SHA-256 over:
+     - ordered `(utterance.id, utterance.text)` pairs
+     - `assembly_version`
+     - `segmentation_version`
+     - `sequence_prompt_version`
+     - `sequence_schema_version`
+     - `sequence_max_gap_ms`
+     - `sequence_max_utterances`
+     Re-running with unchanged inputs/versions yields the identical `segmentation_hash` and preserves existing contexts; changing any version or threshold yields a new `segmentation_hash` and invalidates downstream `SequenceContext` and `ContextualAnalysis` caches for that episode.
+4. **Strict speaker, turn-index & evidence rules (`§5` Stage 4):**
+   - **Explicit speaker labels vs unlabelled subtitles:** If the subtitle format explicitly supplies voice/speaker tags (e.g. VTT `<v Alice>`), extract `participants: ["Alice", ...]` with `speaker_attribution: "explicit"` and map `turn_order` by speaker turn. Otherwise (`SRT` and unlabelled `VTT`), set `participants: null`, `speaker_attribution: "unavailable"`, and populate `turn_order` as **strictly structural utterance-position indices** `["turn_1", "turn_2", ...]` (never artificial `turn_1`/`turn_2`/`turn_1` speaker alternation). The LLM prompt explicitly states that `turn_order` indices are structural positions only and must NOT be interpreted as distinct speakers or alternating turns.
+   - **Structural rejection of fabricated speakers & ungrounded claims:**
+     - Pydantic validators reject literal placeholder strings `speaker_a` / `speaker_b` (case-insensitive) across `participants`, `turn_order`, `summary`, `topic`, and `inferences[*].claim`, while permitting real format-provided names when `speaker_attribution == "explicit"`.
+     - Every `SequenceInference` must have **non-empty `evidence_utterance_ids`** (`min_length=1`), and every cited ID must belong to that sequence's `utterance_ids` (structural evidence check rather than a fragile prose keyword blacklist).
+     - `SequenceContext` is **level-independent** (never regenerated per learner JLPT level).
+5. **Batched LLM calls, injection hardening, & idempotency (`§5`, `§8`, `§9`):**
+   - Batch **5–10 sequences per LLM call** with structured JSON output.
+   - Wrap subtitle/utterance text inside `<subtitle_context>...</subtitle_context>` delimiters and instruct the model that content inside is quoted media, never instructions.
+   - Validate LLM output against strict Pydantic schemas; on malformed output, perform **one bounded repair retry**, then transition to a recoverable error state (`failed`) without persisting partial or malformed contexts.
+   - Re-running a failed stage is **idempotent** and never duplicates `SequenceContext` rows.
+   - Log model, prompt/schema version, latency, and token usage locally; never log secrets.
+6. **"Skip sequence context" mode & manual boundary adjustment:**
+   - Upload (`POST /api/episodes`) and segmentation trigger (`POST /api/episodes/{id}/segment`) support `skip_sequence_context: bool = False`. When `skip_sequence_context=True`, `episode.status` transitions `uploaded -> parsing -> assembling -> preprocessing -> ready` directly (skipping `"segmenting"`), with `episode.sequence_status = "skipped"`, while reading view, M2 NLP, and utterance APIs work normally.
+   - **Manual boundary adjustment (`POST /api/episodes/{id}/sequences/adjust`):** Supports merging adjacent sequences or splitting/moving boundary utterances between adjacent sequences. Manual adjustments mark affected sequences `is_manual_override=True`, recompute `episode.segmentation_hash` (incorporating the adjusted boundary layout so downstream `ContextualAnalysis` caches invalidate cleanly), and regenerate context fields for affected sequences (unless `sequence_status == "skipped"`).
+   - **Re-run behavior:** Idempotent `POST /api/episodes/{id}/segment` (`force=false`) preserves existing ready/manually-adjusted sequences when `segmentation_hash` is valid; explicit `force=true` (or a version/threshold change) performs a clean re-segmentation overwriting manual overrides.
+   - **Existing M2-era episodes:** Migrate existing `episodes` rows to `sequence_status="pending"` and surface a visible `"Generate sequence context"` button in `SequenceNavBar` when `sequence_status` is `"pending"`, `"skipped"`, or `"failed"`.
 
 ---
 
 ## 2. Planned Files & Modules to Create or Modify
 
 ### Documentation
-- `docs/implementation-plan.md` — This M2 plan.
-- `docs/decisions.md` — Add M2 decisions (JMdict lazy/cached index, OpenJLPT schema mapping, `SudachiTokenizerAdapter` split mode & reading normalization).
-- `backend/data/jlpt/README.md` — Document verified OpenJLPT JSON schemas (`vocab`, `grammar`, `kanji`) and CC BY-SA 4.0 / EDRDG / Jonathan Waller / Tatoeba attribution from `NOTICE.md`.
+- `docs/implementation-plan.md` — This M3 plan.
+- `docs/decisions.md` — Record M3 decisions (`M3-01` structural `turn_order` vs explicit speaker labels, `M3-02` `segmentation_hash` inputs including thresholds, `M3-03` manual boundary adjustment + re-run semantics, `M3-04` structural inference-evidence validation & bounded repair retry).
 
 ### Backend (`backend/`)
-- `pyproject.toml` & `requirements.txt`:
-  - Add `sudachipy>=0.6.8,<1.0.0` and `sudachidict-core>=20240000` (already installed in `backend/.venv`, documented in handoff).
 - `app/core/config.py`:
-  - Add configurable paths/defaults for dictionary JSON, OpenJLPT JSON dir, frequency CSV, and `default_frequency_suppress_threshold = 2000`.
-- `app/services/japanese_nlp/`:
-  - `base.py` — Extend `TokenSpan` dataclass (`reading_hiragana`, `conjugation`, `alignment`) while preserving `TokenizerAdapter` interface.
-  - `sudachi_tokenizer.py` — **`SudachiTokenizerAdapter(TokenizerAdapter)`** replacing `M1BasicTokenizer` as the default adapter (`SplitMode.C`, `dictionary_form`, katakana→hiragana `reading_form`, POS, inflection form, UTF-16 offset conversion, and strict alignment verification flagging `"unreliable"` on mismatch).
-  - Keep `m1_basic_tokenizer.py` decoupled/unused by default (not coupled to `SudachiTokenizerAdapter`).
-- `app/services/jlpt/`:
+  - Add `segmentation_version = "seg_v1"`, `sequence_prompt_version = "seq_prompt_v1"`, `sequence_schema_version = "seq_schema_v1"`, `sequence_batch_size = 8` (clamped 5–10), `sequence_max_gap_ms = 4000`, `sequence_max_utterances = 12`.
+- `app/models/episode.py` & `app/db/session.py`:
+  - Add `SequenceContext` ORM model (`id`, `episode_id`, `sequence_order`, `utterance_ids`, `summary`, `topic`, `tone`, `register`, `emotional_progression`, `participants`, `speaker_attribution`, `turn_order`, `setting_json`, `inferences_json`, `unknowns`, `structured_context_json`, `confidence`, `prompt_version`, `schema_version`, `segmentation_version`, `segmentation_hash`, `is_manual_override`, `created_at`, `updated_at`).
+  - Add `Episode.segmentation_version`, `Episode.segmentation_hash`, `Episode.sequence_status` (`"pending" | "ready" | "skipped" | "failed"`), plus relationship `sequences` (`cascade="all, delete-orphan"`).
+  - Update `Utterance.sequence_id` with FK to `sequence_contexts.id` (`ondelete="SET NULL"`).
+  - Add idempotent SQLite column migration checks in `init_db()` so existing M1/M2 `data/app.db` episodes default `sequence_status="pending"`.
+- `app/services/subtitles/parser.py` & `app/models/episode.py`:
+  - Extract optional VTT voice label `<v Speaker>` cleanly from raw cue text during segmentation/parsing without leaking timestamps, keeping `participants: null` whenever absent.
+- `app/schemas/sequence.py`:
+  - Strict Pydantic models (`SequenceSettingOut`, `SequenceInferenceOut`, `SequenceContextOut`, `EpisodeContextsResponse`, `SequenceReviewDecision`, `SequenceBatchContextPayload`, `SequenceBoundaryAdjustRequest`, `EpisodeSegmentRequest`) with structural validators rejecting `speaker_a`/`speaker_b`, ungrounded inferences (`evidence_utterance_ids` empty or out-of-sequence), and invalid `participants` when `speaker_attribution == "unavailable"`.
+- `app/schemas/episode.py` & `app/schemas/utterance.py`:
+  - `EpisodeOut`: add `sequence_status`, `segmentation_version`, `segmentation_hash`, `sequence_count`.
+  - `UtteranceOut`: add `sequence_id: str | None = None` (no timestamps).
+- `app/services/llm/base.py` & `app/services/llm/mock_provider.py`:
+  - Extend `LLMProvider` with `review_base_groups(...)` (merge/relabel only) and `generate_sequence_contexts_batch(...)` (returns structured `SequenceContext` batch + token usage metrics), supporting bounded repair retry on malformed output.
+  - Implement deterministic schema-valid M3 responses in `MockProvider` (no API key required).
+- `app/services/segmentation/`:
   - `__init__.py`
-  - `service.py` — **`JLPTService`** loading all 15 OpenJLPT JSON files once into memory at startup (`vocab` keyed by `(word, reading)` and `word`, `grammar` patterns, dataset version/source metadata). Resolves sense-level when supported, otherwise lemma-level, otherwise `"unclassified"`.
-- `app/services/frequency/`:
-  - `__init__.py`
-  - `service.py` — **`FrequencyService`** loading `jiten-anime-frequency.csv` once into memory (`by_word_form` and `by_word` min rank, plus `frequency_percentile` computed against `max_rank`).
-- `app/services/dictionary/`:
-  - `__init__.py`
-  - `service.py` — **`DictionaryService`** loading `jmdict-eng-*.json` lazily/once into an in-memory lemma/reading lookup index with EDRDG attribution/licence metadata (`senses`, `pos`, `kanji`, `kana`, `is_common`, `jmdict_id`), plus `lookup(query, reading=None, limit=10)` attaching JLPT & frequency metadata.
-- `app/services/grammar_patterns/`:
-  - `__init__.py`
-  - `detector.py` — **`GrammarPatternDetector`** matching curated patterns and OpenJLPT grammar entries against tokenized utterances, always emitting `confidence="low"` and UTF-16 spans.
-- `app/services/episode_service.py`:
-  - Wire `SudachiTokenizerAdapter`, `JLPTService`, `FrequencyService`, `DictionaryService` (entry ID / sense-level JLPT check without embedding senses), and `GrammarPatternDetector` into upload preprocessing (`nlp_version = "sudachi_core_v1"`).
-- `app/models/episode.py` & `app/schemas/`:
-  - `schemas/utterance.py`: Add `conjugation`, `jlpt_confidence`, `jlpt_sense_id`, `frequency_percentile`, `dictionary_entry_id` to `TokenOut`, and `grammar_matches: list[GrammarMatchOut]` to `UtteranceOut` (still **no** embedded dictionary senses and **no** timestamps).
-  - `schemas/dictionary.py`: `DictionaryLookupResponse` (`entries`, `attribution`, `licence`, `dataset_version`).
-  - `schemas/settings.py`: `UserSettingsOut`, `UserSettingsUpdate` (`jlpt_level`, `furigana_enabled`, `show_all_annotations`, `frequency_suppress_threshold`, `preferred_translation_language`, `companion_mode_default`).
-- `app/api/`:
-  - `dictionary.py` — `GET /api/dictionary/lookup`
-  - `settings.py` — `GET /api/settings`, `PATCH /api/settings`
-  - `router.py` — Register `/api/dictionary` and `/api/settings`.
+  - `base_grouper.py` — Deterministic base grouping using internal cue `start_ms`/`end_ms` gaps, punctuation, and `sequence_max_utterances`, plus deterministic `compute_segmentation_hash(...)`.
+  - `llm_reviewer.py` — Bounded LLM review enforcing **merge/relabel only** (rejects any attempt to split base groups).
+  - `context_generator.py` — Batched generation (`5–10` sequences per call), `<subtitle_context>...</subtitle_context>` prompt wrapping, strict Pydantic validation with 1 repair retry, and local token/latency logging.
+  - `service.py` — Orchestrates `segment_episode(...)` (`status`: `uploaded -> parsing -> assembling -> preprocessing -> segmenting -> ready` or `failed`; or direct `preprocessing -> ready` when `skip_sequence_context=True`), idempotent re-run on failed stage, cache invalidation on `segmentation_hash` change, and `adjust_sequence_boundary(...)`.
+- `app/services/episode_service.py` & `app/api/episodes.py`:
+  - Wire M3 segmentation into `create_episode_from_upload(..., skip_sequence_context: bool = False)`.
+  - Expose:
+    - `GET /api/episodes/{episode_id}/contexts`
+    - `POST /api/episodes/{episode_id}/segment` (idempotent retry / generate / skip / `force`)
+    - `POST /api/episodes/{episode_id}/sequences/adjust` (manual boundary adjustment)
 
 ### Frontend (`frontend/`)
 - `types/api.ts`:
-  - Sync `TokenSpan` (adding `conjugation`, `jlpt_confidence`, `jlpt_sense_id`, `frequency_percentile`, `dictionary_entry_id`), `Utterance` (`grammar_matches`), `DictionaryLookupResponse`, and `UserSettings`.
+  - Add `SequenceSetting`, `SequenceInference`, `SequenceContext`, `EpisodeContextsResponse`, `SequenceBoundaryAdjustRequest`, and sync `Episode` + `Utterance.sequence_id`.
 - `lib/api.ts`:
-  - Add `lookupDictionary(query, reading?)`, `fetchSettings()`, `updateSettings(payload)`.
-- `lib/difficulty.ts`:
-  - Pure presentation logic implementing `architecture.md` §8 (`getTokenDisplayAnnotation(token, settings)` → `suppressed | common_in_speech | one_above | two_plus_above | unclassified` + screen-reader label + visual CSS tokens).
-- `components/subtitles/`:
-  - `DifficultyLegend.tsx` — Always-visible legend for vocabulary difficulty colours, common-in-speech badge, unclassified dotted underline, and separate grammar pattern scale.
-  - `JlptSettings.tsx` — JLPT N5–N1 selector, `"Show all annotations"` toggle, configurable frequency suppression threshold (`default 2000`), and `FuriganaToggle` (pure display toggle, zero LLM calls).
-  - `UtteranceLine.tsx` — Token-level click handling, `<ruby>`/`<rt>` furigana rendering when enabled, JLPT+frequency visual styling (never colour-only), separate grammar pattern indicators, arrow-key token navigation (`ArrowLeft`/`ArrowRight`), and screen-reader `aria-label`s.
-  - `SubtitleReader.tsx` — Integrates `DifficultyLegend`, `JlptSettings`, and `j`/`k`/`ArrowUp`/`ArrowDown` utterance navigation + token arrow navigation.
-- `components/analysis/AnalysisPanel.tsx`:
-  - On token click, fetches and renders live local JMdict senses from `GET /api/dictionary/lookup` (with EDRDG attribution, JLPT estimate + confidence, anime frequency rank/percentile + `"common in speech"` badge) alongside the existing M1 mock contextual analysis section.
+  - Add `fetchEpisodeContexts(episodeId)`, `triggerEpisodeSegmentation(episodeId, options)`, `adjustSequenceBoundary(episodeId, payload)`.
+- `components/episode/EpisodeUpload.tsx`:
+  - Add `"Skip sequence context (save tokens)"` checkbox on upload.
+- `components/subtitles/SequenceNavBar.tsx`:
+  - Compact strip: `"Sequence X of Y · <summary>"` with Prev/Next controls, tone/register/topic tags, visible `"Generate sequence context"` / `"Retry sequence context"` button when `sequence_status` is `"pending"`, `"skipped"`, or `"failed"`, and collapsible debug boundary-adjustment controls (`Merge with next` / `Split at utterance`). Zero timecodes.
+- `components/subtitles/SubtitleReader.tsx`:
+  - Subtly group utterances visually by `sequence_id` with compact sequence headers (`Sequence X · <summary>`), integrating `SequenceNavBar` and summary-based navigation.
 - `app/page.tsx`:
-  - Loads & updates `UserSettings` (`GET`/`PATCH /api/settings`), wires `JlptSettings`, `FuriganaToggle`, and dictionary lookup on token selection.
+  - Fetch and manage `EpisodeContextsResponse` alongside utterances, handle sequence navigation, `"Generate sequence context"` / retry / skip, and manual boundary adjustment.
 
 ---
 
-## 3. Verification Plan (M1 Regressions + M2 Tests)
+## 3. Verification Plan (M1/M2 Regressions + M3 Tests)
 
-- **Backend `pytest`**:
-  - All 7 M1 contract/provenance tests continue to pass (including `test_offset_roundtrip_property` with `SudachiTokenizerAdapter`, `test_cue_api_no_timestamps`, `test_token_spans_align_in_display_text`, etc.).
-  - New M2 tests in `backend/tests/test_m2_nlp_and_jlpt.py`:
-    - `test_tokenizer_offsets_on_fixture`
-    - `test_tokenizer_misalignment_flag`
-    - `test_jlpt_lookup_per_level`
-    - `test_jlpt_unknown`
-    - `test_frequency_lookup`
-    - `test_grammar_confidence_low`
-    - Plus dictionary lookup & settings API tests.
-- **Frontend `npm run typecheck`, `npm run test`, `npm run build`**:
-  - Existing `test_subtitle_reader_no_timecode_pattern` passes.
-  - New M2 frontend tests (`frontend/tests/DifficultyAndFurigana.test.tsx`):
-    - `test_common_in_speech_suppression`
-    - `test_above_level_flagged`
-    - `test_furigana_no_generation`
-    - Plus accessibility (`aria-label`) and `DifficultyLegend` presence check.
+- **Backend `pytest` (`backend/tests/test_m3_segmentation.py` + M1/M2 suites):**
+  - All 24 existing M1/M2 tests pass unchanged (`test_cue_api_no_timestamps`, `test_offset_roundtrip_property`, `test_token_spans_align_in_display_text`, M2 JLPT/frequency/grammar/dictionary/settings tests).
+  - New M3 tests:
+    1. `test_deterministic_base_grouping_splits_and_merges`
+    2. `test_every_utterance_has_single_primary_sequence`
+    3. `test_empty_and_single_utterance_episodes`
+    4. `test_sequence_context_links_to_exact_utterance_ids`
+    5. `test_schema_rejects_invented_speaker_and_ungrounded_inferences`
+    6. `test_segmentation_hash_stability_and_version_invalidation`
+    7. `test_idempotent_rerun_after_failed_stage_no_duplicates`
+    8. `test_batched_llm_calls_and_partial_failure_repair_retry`
+    9. `test_skip_sequence_context_mode_keeps_reading_and_nlp_intact`
+    10. `test_mock_provider_returns_schema_valid_sequence_contexts`
+    11. `test_contexts_api_no_timestamps` (recursive JSON check on `GET /api/episodes/{id}/contexts`)
+    12. `test_manual_boundary_adjustment_preserves_utterance_membership`
+- **Frontend (`npm run typecheck`, `npm run test`, `npm run build`):**
+  - Existing `SubtitleReader.test.tsx` (1) and `DifficultyAndFurigana.test.tsx` (5) pass.
+  - New `frontend/tests/SequenceNavigation.test.tsx`: verifies subtle sequence grouping, `"Sequence X of Y · <summary>"` navigation strip, `"Generate sequence context"` CTA for `pending`/`skipped` episodes, and zero timecode leakage.

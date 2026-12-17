@@ -24,3 +24,14 @@ def contains_kana(text: str) -> bool:
         if (0x3041 <= code <= 0x3096) or (0x30A1 <= code <= 0x30FA):
             return True
     return False
+
+
+def is_kana_only(text: str) -> bool:
+    """Return True if `text` is non-empty and consists exclusively of kana / prolonged sound mark."""
+    if not text:
+        return False
+    for ch in text:
+        code = ord(ch)
+        if not ((0x3041 <= code <= 0x309F) or (0x30A1 <= code <= 0x30FF) or ch == "ー"):
+            return False
+    return True

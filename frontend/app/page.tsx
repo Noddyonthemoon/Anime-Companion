@@ -6,13 +6,16 @@ import { EpisodeList } from "../components/episode/EpisodeList";
 import { EpisodeUpload } from "../components/episode/EpisodeUpload";
 import { SubtitleReader } from "../components/subtitles/SubtitleReader";
 import {
+  adjustSequenceBoundary,
   deleteEpisode,
+  fetchEpisodeContexts,
   fetchEpisodeUtterances,
   fetchHealth,
   fetchSettings,
   listEpisodes,
   lookupDictionary,
   requestAnalysis,
+  triggerEpisodeSegmentation,
   updateEpisodeMetadata,
   updateSettings,
 } from "../lib/api";
@@ -25,6 +28,8 @@ import type {
   HealthResponse,
   LearnerLevel,
   SelectionTarget,
+  SequenceBoundaryAdjustRequest,
+  SequenceContext,
   UserSettings,
   UserSettingsUpdate,
   Utterance,
@@ -39,6 +44,10 @@ export default function CompanionPage() {
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [utterances, setUtterances] = useState<Utterance[]>([]);
+  const [sequences, setSequences] = useState<SequenceContext[]>([]);
+  const [sequenceStatus, setSequenceStatus] = useState<string>("pending");
+  const [activeSequenceIndex, setActiveSequenceIndex] = useState<number>(0);
+  const [sequenceBusy, setSequenceBusy] = useState<boolean>(false);
   const [loadingUtterances, setLoadingUtterances] = useState(false);
   const [readerError, setReaderError] = useState<string | null>(null);
 
@@ -84,9 +93,20 @@ export default function CompanionPage() {
     loadEpisodes();
   }, [loadEpisodes]);
 
+  const loadEpisodeData = useCallback(async (epId: string) => {
+    const [uttRes, ctxRes] = await Promise.all([
+      fetchEpisodeUtterances(epId),
+      fetchEpisodeContexts(epId),
+    ]);
+    return { uttRes, ctxRes };
+  }, []);
+
   useEffect(() => {
     if (!selectedEpisodeId) {
       setUtterances([]);
+      setSequences([]);
+      setSequenceStatus("pending");
+      setActiveSequenceIndex(0);
       return;
     }
     let cancelled = false;
@@ -95,11 +115,14 @@ export default function CompanionPage() {
     setSelection(null);
     setAnalysis(null);
     setDictionaryResult(null);
+    setActiveSequenceIndex(0);
 
-    fetchEpisodeUtterances(selectedEpisodeId)
-      .then((res) => {
+    loadEpisodeData(selectedEpisodeId)
+      .then(({ uttRes, ctxRes }) => {
         if (!cancelled) {
-          setUtterances(res.utterances);
+          setUtterances(uttRes.utterances);
+          setSequences(ctxRes.sequences);
+          setSequenceStatus(ctxRes.sequence_status);
         }
       })
       .catch((err) => {
@@ -116,7 +139,7 @@ export default function CompanionPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedEpisodeId]);
+  }, [selectedEpisodeId, loadEpisodeData]);
 
   const handleUpdateSettings = useCallback(async (patch: UserSettingsUpdate) => {
     setUserSettings((prev) => ({ ...prev, ...patch }));
@@ -204,8 +227,87 @@ export default function CompanionPage() {
 
   function handleSelect(target: SelectionTarget) {
     setSelection(target);
+    if (target.utterance.sequence_id) {
+      const seqIdx = sequences.findIndex(
+        (s) => s.sequence_id === target.utterance.sequence_id
+      );
+      if (seqIdx >= 0) {
+        setActiveSequenceIndex(seqIdx);
+      }
+    }
     runDictionaryLookupFor(target);
     runAnalysisFor(target);
+  }
+
+  function handleSelectSequence(index: number) {
+    const safeIdx = Math.max(0, Math.min(sequences.length - 1, index));
+    setActiveSequenceIndex(safeIdx);
+    const seq = sequences[safeIdx];
+    if (!seq || !selectedEpisodeId) {
+      return;
+    }
+    const firstUtt = utterances.find((u) => u.id === seq.utterance_ids[0]);
+    if (firstUtt) {
+      setSelection({
+        episodeId: selectedEpisodeId,
+        utterance: firstUtt,
+        selectionType: "utterance",
+        selectedText: firstUtt.text,
+        startOffsetUtf16: 0,
+        endOffsetUtf16: firstUtt.text.length,
+      });
+    }
+  }
+
+  async function handleGenerateSequenceContext(options?: {
+    skipSequenceContext?: boolean;
+    force?: boolean;
+  }) {
+    if (!selectedEpisodeId) {
+      return;
+    }
+    setSequenceBusy(true);
+    setReaderError(null);
+    try {
+      const ctxRes = await triggerEpisodeSegmentation(selectedEpisodeId, options);
+      const uttRes = await fetchEpisodeUtterances(selectedEpisodeId);
+      setSequences(ctxRes.sequences);
+      setSequenceStatus(ctxRes.sequence_status);
+      setUtterances(uttRes.utterances);
+      setActiveSequenceIndex(0);
+      loadEpisodes();
+    } catch (err) {
+      setReaderError(
+        err instanceof Error ? err.message : "Failed to generate sequence context."
+      );
+    } finally {
+      setSequenceBusy(false);
+    }
+  }
+
+  async function handleAdjustBoundary(payload: SequenceBoundaryAdjustRequest) {
+    if (!selectedEpisodeId) {
+      return;
+    }
+    setSequenceBusy(true);
+    setReaderError(null);
+    try {
+      const ctxRes = await adjustSequenceBoundary(selectedEpisodeId, payload);
+      const uttRes = await fetchEpisodeUtterances(selectedEpisodeId);
+      setSequences(ctxRes.sequences);
+      setSequenceStatus(ctxRes.sequence_status);
+      setUtterances(uttRes.utterances);
+      setActiveSequenceIndex((prev) =>
+        Math.max(0, Math.min(ctxRes.sequences.length - 1, prev))
+      );
+      loadEpisodes();
+    } catch (err) {
+      setReaderError(
+        err instanceof Error ? err.message : "Failed to adjust sequence boundary."
+      );
+    } finally {
+      setSequenceBusy(false);
+    }
   }
 
   function handleUploaded(ep: Episode) {
@@ -240,7 +342,7 @@ export default function CompanionPage() {
               Anime Japanese Learning Companion
             </h1>
             <p className="text-xs text-slate-500">
-              Utterance-focused subtitle reading · Milestone 2
+              Utterance-focused subtitle reading · Milestone 3
             </p>
           </div>
 
@@ -297,11 +399,18 @@ export default function CompanionPage() {
                   : null
               }
               utterances={utterances}
+              sequences={sequences}
+              sequenceStatus={sequenceStatus}
+              activeSequenceIndex={activeSequenceIndex}
+              sequenceBusy={sequenceBusy}
               isLoading={loadingUtterances}
               error={readerError}
               selectedSelection={selection}
               settings={userSettings}
               onUpdateSettings={handleUpdateSettings}
+              onSelectSequence={handleSelectSequence}
+              onGenerateSequenceContext={handleGenerateSequenceContext}
+              onAdjustBoundary={handleAdjustBoundary}
               onSelect={handleSelect}
             />
           </div>

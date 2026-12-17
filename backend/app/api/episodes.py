@@ -10,6 +10,11 @@ from app.schemas.episode import (
     EpisodeOut,
     EpisodeUpdate,
 )
+from app.schemas.sequence import (
+    EpisodeContextsResponse,
+    EpisodeSegmentRequest,
+    SequenceBoundaryAdjustRequest,
+)
 from app.schemas.utterance import EpisodeUtterancesResponse, UtteranceOut
 from app.services.episode_service import (
     EncodingUncertainError,
@@ -22,6 +27,12 @@ from app.services.episode_service import (
     list_episodes,
     preview_subtitle_upload,
     update_episode,
+)
+from app.services.segmentation import (
+    SegmentationError,
+    adjust_sequence_boundary,
+    get_episode_contexts,
+    segment_episode,
 )
 from app.services.subtitles.encoding import SubtitleEncodingError
 from app.services.subtitles.parser import SubtitleParseError
@@ -52,6 +63,7 @@ async def upload_episode(
     episode_number: int | None = Form(default=None),
     display_title: str | None = Form(default=None),
     encoding: str | None = Form(default=None),
+    skip_sequence_context: bool = Form(default=False),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> EpisodeOut:
@@ -68,6 +80,7 @@ async def upload_episode(
             season_number=season_number,
             episode_number=episode_number,
             display_title=display_title,
+            skip_sequence_context=skip_sequence_context,
         )
     except EncodingUncertainError as exc:
         raise HTTPException(
@@ -130,3 +143,63 @@ def read_utterance(utterance_id: str, db: Session = Depends(get_db)) -> Utteranc
         return get_utterance(db, utterance_id)
     except EpisodeNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/episodes/{episode_id}/contexts", response_model=EpisodeContextsResponse)
+def list_episode_contexts(
+    episode_id: str, db: Session = Depends(get_db)
+) -> EpisodeContextsResponse:
+    try:
+        return get_episode_contexts(db, episode_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/episodes/{episode_id}/segment", response_model=EpisodeContextsResponse)
+def run_episode_segmentation(
+    episode_id: str,
+    payload: EpisodeSegmentRequest | None = None,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> EpisodeContextsResponse:
+    req = payload or EpisodeSegmentRequest()
+    try:
+        return segment_episode(
+            db=db,
+            episode_id=episode_id,
+            settings=settings,
+            skip_sequence_context=req.skip_sequence_context,
+            force=req.force,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except SegmentationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Sequence segmentation failed (recoverable): {exc}",
+        ) from exc
+
+
+@router.post("/episodes/{episode_id}/sequences/adjust", response_model=EpisodeContextsResponse)
+def adjust_episode_sequence_boundary(
+    episode_id: str,
+    payload: SequenceBoundaryAdjustRequest,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> EpisodeContextsResponse:
+    try:
+        return adjust_sequence_boundary(
+            db=db,
+            episode_id=episode_id,
+            payload=payload,
+            settings=settings,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except SegmentationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Boundary adjustment context refresh failed: {exc}",
+        ) from exc

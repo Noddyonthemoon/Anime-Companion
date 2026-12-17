@@ -42,10 +42,14 @@ export interface Episode {
   status: string;
   cue_count: number;
   utterance_count: number;
+  sequence_count: number;
   parser_version: string;
   raw_to_display_transform_version: string;
   assembly_version: string;
   nlp_version: string;
+  segmentation_version: string;
+  segmentation_hash: string | null;
+  sequence_status: string;
   error_message: string | null;
   created_at: string;
   updated_at: string;
@@ -119,6 +123,7 @@ export interface Utterance {
   cue_offset_map: CueOffsetMapItem[];
   assembly_strategy: string;
   assembly_version: string;
+  sequence_id: string | null;
   tokens: TokenSpan[];
   grammar_matches: GrammarMatch[];
 }
@@ -247,3 +252,54 @@ export interface UserSettings {
 }
 
 export type UserSettingsUpdate = Partial<UserSettings>;
+
+export interface SequenceSetting {
+  value: string | null;
+  evidence: string;
+}
+
+export interface SequenceInference {
+  claim: string;
+  confidence: "low" | "medium" | "high";
+  evidence_utterance_ids: string[];
+}
+
+/** Public SequenceContext shape. Strictly excludes timestamps and timecodes. */
+export interface SequenceContext {
+  sequence_id: string;
+  sequence_order: number;
+  utterance_ids: string[];
+  summary: string;
+  topic: string;
+  participants: string[] | null;
+  speaker_attribution: "unavailable" | "explicit";
+  turn_order: string[];
+  setting: SequenceSetting;
+  tone: string[];
+  register: string;
+  emotional_progression: string[];
+  inferences: SequenceInference[];
+  unknowns: string[];
+  confidence: "low" | "medium" | "high";
+  prompt_version: string;
+  schema_version: string;
+  segmentation_version: string;
+  segmentation_hash: string;
+  is_manual_override: boolean;
+}
+
+export interface EpisodeContextsResponse {
+  episode_id: string;
+  status: string;
+  sequence_status: string;
+  segmentation_version: string;
+  segmentation_hash: string | null;
+  sequence_count: number;
+  sequences: SequenceContext[];
+}
+
+export interface SequenceBoundaryAdjustRequest {
+  action: "merge_with_next" | "split_at_utterance";
+  sequence_id: string;
+  split_utterance_id?: string | null;
+}

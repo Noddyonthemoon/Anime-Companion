@@ -130,6 +130,55 @@ def test_frequency_lookup() -> None:
     assert missing is None
 
 
+def test_kana_lemma_resolves_via_normalized_form_and_reading() -> None:
+    settings = get_settings()
+    tokenizer = get_sudachi_tokenizer()
+    jlpt = get_jlpt_service(settings.resolved_jlpt_json_dir())
+    freq = get_frequency_service(settings.resolved_frequency_csv_path())
+
+    # Kana conjugated surface ひらかれた -> Sudachi lemma ひらく, normalized_form 開く
+    tokens = tokenizer.tokenize("ひらかれたページ")
+    hiraka = next(t for t in tokens if t.surface == "ひらか")
+    assert hiraka.lemma == "ひらく"
+    assert hiraka.normalized_form == "開く"
+
+    jlpt_res = jlpt.lookup_vocab(
+        hiraka.lemma,
+        reading=hiraka.reading,
+        surface=hiraka.surface,
+        normalized_form=hiraka.normalized_form,
+    )
+    assert jlpt_res.level == "N4"
+    assert jlpt_res.confidence == "medium"
+
+    freq_res = freq.lookup(
+        hiraka.lemma,
+        reading=hiraka.reading,
+        surface=hiraka.surface,
+        normalized_form=hiraka.normalized_form,
+    )
+    assert freq_res is not None
+    assert freq_res.rank == 457
+
+    # Even without normalized_form, kana lemma ひらく resolves via reading index
+    assert jlpt.lookup_vocab("ひらく").level == "N4"
+    freq_kana = freq.lookup("ひらく")
+    assert freq_kana is not None
+    assert freq_kana.rank == 457
+
+    # Inflected verb stems must resolve to verb lemma rank, not rarer surface homographs
+    dashi_tokens = tokenizer.tokenize("歩き出した")
+    aruki = next(t for t in dashi_tokens if t.surface == "歩き")
+    dashi = next(t for t in dashi_tokens if t.surface == "出し")
+    aruki_freq = freq.lookup(aruki.lemma, reading=aruki.reading, surface=aruki.surface, normalized_form=aruki.normalized_form)
+    dashi_freq = freq.lookup(dashi.lemma, reading=dashi.reading, surface=dashi.surface, normalized_form=dashi.normalized_form)
+    assert aruki_freq is not None and aruki_freq.rank < 2000
+    assert dashi_freq is not None and dashi_freq.rank < 2000
+
+    # 眠り is not in OpenJLPT vocab and stays honestly unclassified
+    assert jlpt.lookup_vocab("眠り", reading="ねむり").level == "unclassified"
+
+
 def test_grammar_confidence_low() -> None:
     settings = get_settings()
     jlpt = get_jlpt_service(settings.resolved_jlpt_json_dir())

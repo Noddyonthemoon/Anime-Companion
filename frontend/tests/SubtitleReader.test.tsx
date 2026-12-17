@@ -44,6 +44,7 @@ const SYNTHETIC_UTTERANCES: Utterance[] = [
     ],
     assembly_strategy: "deterministic_v1",
     assembly_version: "v1",
+    sequence_id: null,
     tokens: [
       {
         id: "tok-1",
@@ -113,6 +114,7 @@ const SYNTHETIC_UTTERANCES: Utterance[] = [
     ],
     assembly_strategy: "deterministic_v1",
     assembly_version: "v1",
+    sequence_id: null,
     tokens: [],
     grammar_matches: [],
   },

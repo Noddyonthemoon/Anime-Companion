@@ -71,6 +71,7 @@ class UtteranceOut(BaseModel):
     cue_offset_map: list[CueOffsetMapItem]
     assembly_strategy: str
     assembly_version: str
+    sequence_id: str | None = None
     tokens: list[TokenOut]
     grammar_matches: list[GrammarMatchOut] = Field(default_factory=list)
 

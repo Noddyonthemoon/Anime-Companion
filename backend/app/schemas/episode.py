@@ -48,10 +48,14 @@ class EpisodeOut(BaseModel):
     status: str
     cue_count: int = 0
     utterance_count: int = 0
+    sequence_count: int = 0
     parser_version: str
     raw_to_display_transform_version: str
     assembly_version: str
     nlp_version: str
+    segmentation_version: str = "seg_v1"
+    segmentation_hash: str | None = None
+    sequence_status: str = "pending"
     error_message: str | None = None
     created_at: datetime
     updated_at: datetime

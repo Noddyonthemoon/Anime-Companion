@@ -50,14 +50,32 @@ def init_db(engine: Engine | None = None) -> None:
     Base.metadata.create_all(bind=target)
     if target.dialect.name == "sqlite":
         with target.begin() as conn:
-            cols = {
+            utt_cols = {
                 row[1]
                 for row in conn.exec_driver_sql("PRAGMA table_info(utterances)").fetchall()
             }
-            if cols and "grammar_matches" not in cols:
+            if utt_cols and "grammar_matches" not in utt_cols:
                 conn.exec_driver_sql(
                     "ALTER TABLE utterances ADD COLUMN grammar_matches JSON NOT NULL DEFAULT '[]'"
                 )
+
+            ep_cols = {
+                row[1]
+                for row in conn.exec_driver_sql("PRAGMA table_info(episodes)").fetchall()
+            }
+            if ep_cols:
+                if "segmentation_version" not in ep_cols:
+                    conn.exec_driver_sql(
+                        "ALTER TABLE episodes ADD COLUMN segmentation_version VARCHAR(32) NOT NULL DEFAULT 'seg_v1'"
+                    )
+                if "segmentation_hash" not in ep_cols:
+                    conn.exec_driver_sql(
+                        "ALTER TABLE episodes ADD COLUMN segmentation_hash VARCHAR(64)"
+                    )
+                if "sequence_status" not in ep_cols:
+                    conn.exec_driver_sql(
+                        "ALTER TABLE episodes ADD COLUMN sequence_status VARCHAR(32) NOT NULL DEFAULT 'pending'"
+                    )
 
 
 def get_db() -> Generator[Session, None, None]:

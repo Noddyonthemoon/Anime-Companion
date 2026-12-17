@@ -71,6 +71,25 @@ function parseJlptRank(level: string | null | undefined): number | null {
   return upper in JLPT_NUMERIC_RANK ? JLPT_NUMERIC_RANK[upper] : null;
 }
 
+export function isTokenCommonInSpeech(
+  token: Pick<TokenSpan, "pos" | "jlpt_level_estimate" | "frequency_rank">,
+  settings: Pick<UserSettings, "jlpt_level" | "frequency_suppress_threshold">
+): boolean {
+  if (token.pos === "punctuation" || token.pos === "symbol") {
+    return false;
+  }
+  const tokenRank = parseJlptRank(token.jlpt_level_estimate);
+  if (tokenRank === null) {
+    return false;
+  }
+  const learnerRank = JLPT_NUMERIC_RANK[settings.jlpt_level] ?? 3;
+  const levelsAbove = learnerRank - tokenRank;
+  if (levelsAbove < 1) {
+    return false;
+  }
+  return isCommonInSpeech(token.frequency_rank, settings.frequency_suppress_threshold);
+}
+
 export function getTokenDisplayAnnotation(
   token: TokenSpan,
   settings: Pick<
@@ -92,21 +111,15 @@ export function getTokenDisplayAnnotation(
   }
 
   const tokenRank = parseJlptRank(token.jlpt_level_estimate);
-  const commonSpeech = isCommonInSpeech(
-    token.frequency_rank,
-    settings.frequency_suppress_threshold
-  );
 
   if (tokenRank === null) {
     return {
       category: "unclassified",
       isColourFlagged: false,
-      isCommonInSpeech: commonSpeech,
+      isCommonInSpeech: false,
       badgeText: settings.show_all_annotations ? "?" : null,
       className: "border-b-2 border-dotted border-slate-400 hover:bg-slate-100",
-      ariaLabel: `Unclassified vocabulary: ${token.surface}${readingNote}${
-        commonSpeech ? ", common in speech" : ""
-      }`,
+      ariaLabel: `Unclassified vocabulary: ${token.surface}${readingNote}`,
     };
   }
 
@@ -119,7 +132,7 @@ export function getTokenDisplayAnnotation(
       return {
         category: "at_or_below",
         isColourFlagged: false,
-        isCommonInSpeech: commonSpeech,
+        isCommonInSpeech: false,
         badgeText: levelLabel,
         className: "border-b border-slate-300 text-slate-900 hover:bg-slate-100",
         ariaLabel: `${levelLabel} vocabulary (at or below ${settings.jlpt_level}): ${token.surface}${readingNote}`,
@@ -128,14 +141,14 @@ export function getTokenDisplayAnnotation(
     return {
       category: "suppressed",
       isColourFlagged: false,
-      isCommonInSpeech: commonSpeech,
+      isCommonInSpeech: false,
       badgeText: null,
       className: "hover:bg-indigo-100 hover:text-indigo-950",
       ariaLabel: `${levelLabel} vocabulary: ${token.surface}${readingNote}`,
     };
   }
 
-  if (commonSpeech) {
+  if (isCommonInSpeech(token.frequency_rank, settings.frequency_suppress_threshold)) {
     return {
       category: "common_in_speech",
       isColourFlagged: false,

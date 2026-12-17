@@ -4,9 +4,11 @@ import type {
   DictionaryLookupResponse,
   EncodingPreviewResponse,
   Episode,
+  EpisodeContextsResponse,
   EpisodeUpdate,
   EpisodeUtterancesResponse,
   HealthResponse,
+  SequenceBoundaryAdjustRequest,
   UserSettings,
   UserSettingsUpdate,
 } from "../types/api";
@@ -83,6 +85,7 @@ export async function uploadEpisode(params: {
   episodeNumber?: number | null;
   displayTitle?: string | null;
   encoding?: string;
+  skipSequenceContext?: boolean;
 }): Promise<Episode> {
   const form = new FormData();
   form.append("file", params.file);
@@ -98,6 +101,9 @@ export async function uploadEpisode(params: {
   }
   if (params.encoding) {
     form.append("encoding", params.encoding);
+  }
+  if (params.skipSequenceContext !== undefined) {
+    form.append("skip_sequence_context", String(params.skipSequenceContext));
   }
   const res = await fetch(`${API_BASE}/api/episodes`, {
     method: "POST",
@@ -171,4 +177,47 @@ export async function updateSettings(payload: UserSettingsUpdate): Promise<UserS
     body: JSON.stringify(payload),
   });
   return parseResponse<UserSettings>(res);
+}
+
+export async function fetchEpisodeContexts(
+  episodeId: string
+): Promise<EpisodeContextsResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}/contexts`,
+    { cache: "no-store" }
+  );
+  return parseResponse<EpisodeContextsResponse>(res);
+}
+
+export async function triggerEpisodeSegmentation(
+  episodeId: string,
+  options?: { skipSequenceContext?: boolean; force?: boolean }
+): Promise<EpisodeContextsResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}/segment`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        skip_sequence_context: options?.skipSequenceContext ?? false,
+        force: options?.force ?? false,
+      }),
+    }
+  );
+  return parseResponse<EpisodeContextsResponse>(res);
+}
+
+export async function adjustSequenceBoundary(
+  episodeId: string,
+  payload: SequenceBoundaryAdjustRequest
+): Promise<EpisodeContextsResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}/sequences/adjust`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseResponse<EpisodeContextsResponse>(res);
 }

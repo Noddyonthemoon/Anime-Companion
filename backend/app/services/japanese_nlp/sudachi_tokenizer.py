@@ -118,6 +118,8 @@ class SudachiTokenizerAdapter(TokenizerAdapter):
             pos = _normalize_pos(pos_tuple, surface)
             conjugation = _extract_conjugation(pos_tuple)
             lemma = morph.dictionary_form() or surface
+            norm_fn = getattr(morph, "normalized_form", None)
+            normalized_form = norm_fn() if callable(norm_fn) else None
             reading = _normalize_reading(morph.reading_form(), pos)
 
             tokens.append(
@@ -130,6 +132,7 @@ class SudachiTokenizerAdapter(TokenizerAdapter):
                     display_start_utf16=start_u16,
                     display_end_utf16=end_u16,
                     alignment="ok" if alignment == "ok" else "unreliable",
+                    normalized_form=normalized_form or None,
                 )
             )
 

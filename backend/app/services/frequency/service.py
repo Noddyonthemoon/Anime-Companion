@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from app.services.japanese_nlp.kana import katakana_to_hiragana
+from app.services.japanese_nlp.kana import is_kana_only, katakana_to_hiragana
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,7 @@ class FrequencyService:
         self.csv_path = csv_path
         self._by_word_form: dict[tuple[str, str], int] = {}
         self._by_word: dict[str, int] = {}
+        self._by_form: dict[str, int] = {}
         self.max_rank: int = 1
         self._load()
 
@@ -68,6 +69,9 @@ class FrequencyService:
                         prev_wf_rank = self._by_word_form.get(key)
                         if prev_wf_rank is None or rank < prev_wf_rank:
                             self._by_word_form[key] = rank
+                        prev_f_rank = self._by_form.get(form_key)
+                        if prev_f_rank is None or rank < prev_f_rank:
+                            self._by_form[form_key] = rank
 
         self.max_rank = max_seen
 
@@ -85,21 +89,53 @@ class FrequencyService:
         lemma: str,
         reading: str | None = None,
         surface: str | None = None,
+        normalized_form: str | None = None,
     ) -> FrequencyLookupResult | None:
         hira_reading = katakana_to_hiragana(reading) if reading else None
+        hira_lemma = katakana_to_hiragana(lemma)
 
+        # 1. Exact (word, form) match on lemma / normalized_form
         if hira_reading:
-            for term in (lemma, surface):
-                if not term:
-                    continue
-                rank = self._by_word_form.get((term, hira_reading))
-                if rank is not None:
-                    return self._to_result(rank)
+            rank = self._by_word_form.get((lemma, hira_reading))
+            if rank is not None:
+                return self._to_result(rank)
+        if normalized_form and is_kana_only(lemma):
+            rank = self._by_word_form.get((normalized_form, hira_lemma))
+            if rank is not None:
+                return self._to_result(rank)
+        if normalized_form and hira_reading:
+            rank = self._by_word_form.get((normalized_form, hira_reading))
+            if rank is not None:
+                return self._to_result(rank)
 
-        for term in (lemma, surface):
+        # 2. Word / reading match on lemma (preferring lemma over inflected surface)
+        if is_kana_only(lemma):
+            candidates = [
+                r
+                for r in (self._by_word.get(lemma), self._by_form.get(hira_lemma))
+                if r is not None
+            ]
+            if candidates:
+                return self._to_result(min(candidates))
+
+        for term in (lemma, normalized_form):
             if not term:
                 continue
             rank = self._by_word.get(term)
+            if rank is not None:
+                return self._to_result(rank)
+
+        # 3. Fallback to surface / reading
+        if surface and hira_reading:
+            rank = self._by_word_form.get((surface, hira_reading))
+            if rank is not None:
+                return self._to_result(rank)
+        if surface:
+            rank = self._by_word.get(surface)
+            if rank is not None:
+                return self._to_result(rank)
+        if hira_reading:
+            rank = self._by_form.get(hira_reading)
             if rank is not None:
                 return self._to_result(rank)
 

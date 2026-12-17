@@ -32,6 +32,12 @@ from app.services.frequency import get_frequency_service
 from app.services.grammar_patterns import UtteranceTokenInput, get_grammar_detector
 from app.services.japanese_nlp.sudachi_tokenizer import get_sudachi_tokenizer
 from app.services.jlpt import get_jlpt_service
+from app.services.segmentation import (
+    SegmentationError,
+    adjust_sequence_boundary,
+    get_episode_contexts,
+    segment_episode,
+)
 from app.services.subtitles.encoding import (
     EncodingResult,
     SubtitleEncodingError,
@@ -140,7 +146,12 @@ def preview_subtitle_upload(
     return _build_preview_response(filename, subtitle_format, encoding_result)
 
 
-def _episode_to_out(episode: Episode, cue_count: int, utterance_count: int) -> EpisodeOut:
+def _episode_to_out(
+    episode: Episode,
+    cue_count: int,
+    utterance_count: int,
+    sequence_count: int = 0,
+) -> EpisodeOut:
     return EpisodeOut(
         id=episode.id,
         anime_title=episode.anime_title,
@@ -154,10 +165,14 @@ def _episode_to_out(episode: Episode, cue_count: int, utterance_count: int) -> E
         status=episode.status,
         cue_count=cue_count,
         utterance_count=utterance_count,
+        sequence_count=sequence_count,
         parser_version=episode.parser_version,
         raw_to_display_transform_version=episode.raw_to_display_transform_version,
         assembly_version=episode.assembly_version,
         nlp_version=episode.nlp_version,
+        segmentation_version=episode.segmentation_version,
+        segmentation_hash=episode.segmentation_hash,
+        sequence_status=episode.sequence_status,
         error_message=episode.error_message,
         created_at=episode.created_at,
         updated_at=episode.updated_at,
@@ -174,6 +189,7 @@ def create_episode_from_upload(
     season_number: int | None = None,
     episode_number: int | None = None,
     display_title: str | None = None,
+    skip_sequence_context: bool = False,
 ) -> EpisodeOut:
     validate_upload_bytes(raw_bytes, filename, settings.max_upload_bytes)
     encoding_result = decode_subtitle_bytes(raw_bytes, preferred_encoding=encoding)
@@ -221,11 +237,13 @@ def create_episode_from_upload(
             subtitle_format=subtitle_format,
             encoding_used=encoding_result.detected_encoding,
             language="ja",
-            status="ready",
+            status="preprocessing",
             parser_version=PARSER_VERSION,
             raw_to_display_transform_version=TRANSFORM_VERSION,
             assembly_version=ASSEMBLY_VERSION,
             nlp_version=tokenizer.version,
+            segmentation_version=settings.segmentation_version,
+            sequence_status="skipped" if skip_sequence_context else "pending",
         )
         db.add(episode)
 
@@ -307,20 +325,32 @@ def create_episode_from_upload(
                         dict_entry_id: str | None = None
                     else:
                         jlpt_res = jlpt_svc.lookup_vocab(
-                            tok.lemma, reading=tok.reading, surface=tok.surface
+                            tok.lemma,
+                            reading=tok.reading,
+                            surface=tok.surface,
+                            normalized_form=tok.normalized_form,
                         )
                         jlpt_level = jlpt_res.level
                         jlpt_conf = jlpt_res.confidence
                         jlpt_sense_id = jlpt_res.sense_id
 
                         freq_res = freq_svc.lookup(
-                            tok.lemma, reading=tok.reading, surface=tok.surface
+                            tok.lemma,
+                            reading=tok.reading,
+                            surface=tok.surface,
+                            normalized_form=tok.normalized_form,
                         )
                         freq_rank = freq_res.rank if freq_res is not None else None
                         freq_pct = freq_res.percentile if freq_res is not None else None
 
                         dict_entry_id = dict_svc.find_primary_entry_id(
                             tok.lemma, reading=tok.reading, surface=tok.surface
+                        ) or (
+                            dict_svc.find_primary_entry_id(
+                                tok.normalized_form, reading=tok.reading, surface=tok.surface
+                            )
+                            if tok.normalized_form
+                            else None
                         )
 
                     utt_token_inputs.append(
@@ -392,17 +422,42 @@ def create_episode_from_upload(
             stored_path.unlink(missing_ok=True)
         raise
 
-    return _episode_to_out(episode, cue_count=len(cue_records), utterance_count=len(utterance_records))
+    seq_count = 0
+    try:
+        ctx_res = segment_episode(
+            db=db,
+            episode_id=episode_id,
+            settings=settings,
+            skip_sequence_context=skip_sequence_context,
+        )
+        seq_count = ctx_res.sequence_count
+    except SegmentationError:
+        # Subtitle reading + deterministic M2 NLP remain usable if sequence LLM stage fails
+        seq_count = 0
+
+    db.refresh(episode)
+    episode_out = get_episode(db, episode_id)
+    return episode_out
 
 
 def list_episodes(db: Session) -> list[EpisodeOut]:
     episodes = db.scalars(
         select(Episode)
-        .options(selectinload(Episode.cues), selectinload(Episode.utterances))
+        .options(
+            selectinload(Episode.cues),
+            selectinload(Episode.utterances),
+            selectinload(Episode.sequences),
+        )
+        .execution_options(populate_existing=True)
         .order_by(Episode.created_at.desc())
     ).all()
     return [
-        _episode_to_out(ep, cue_count=len(ep.cues), utterance_count=len(ep.utterances))
+        _episode_to_out(
+            ep,
+            cue_count=len(ep.cues),
+            utterance_count=len(ep.utterances),
+            sequence_count=len(ep.sequences),
+        )
         for ep in episodes
     ]
 
@@ -411,18 +466,33 @@ def get_episode(db: Session, episode_id: str) -> EpisodeOut:
     episode = db.scalar(
         select(Episode)
         .where(Episode.id == episode_id)
-        .options(selectinload(Episode.cues), selectinload(Episode.utterances))
+        .options(
+            selectinload(Episode.cues),
+            selectinload(Episode.utterances),
+            selectinload(Episode.sequences),
+        )
+        .execution_options(populate_existing=True)
     )
     if episode is None:
         raise EpisodeNotFoundError(f"Episode '{episode_id}' not found.")
-    return _episode_to_out(episode, cue_count=len(episode.cues), utterance_count=len(episode.utterances))
+    return _episode_to_out(
+        episode,
+        cue_count=len(episode.cues),
+        utterance_count=len(episode.utterances),
+        sequence_count=len(episode.sequences),
+    )
 
 
 def update_episode(db: Session, episode_id: str, payload: EpisodeUpdate) -> EpisodeOut:
     episode = db.scalar(
         select(Episode)
         .where(Episode.id == episode_id)
-        .options(selectinload(Episode.cues), selectinload(Episode.utterances))
+        .options(
+            selectinload(Episode.cues),
+            selectinload(Episode.utterances),
+            selectinload(Episode.sequences),
+        )
+        .execution_options(populate_existing=True)
     )
     if episode is None:
         raise EpisodeNotFoundError(f"Episode '{episode_id}' not found.")
@@ -433,7 +503,12 @@ def update_episode(db: Session, episode_id: str, payload: EpisodeUpdate) -> Epis
     episode.display_title = payload.display_title.strip() if payload.display_title else None
     db.commit()
     db.refresh(episode)
-    return _episode_to_out(episode, cue_count=len(episode.cues), utterance_count=len(episode.utterances))
+    return _episode_to_out(
+        episode,
+        cue_count=len(episode.cues),
+        utterance_count=len(episode.utterances),
+        sequence_count=len(episode.sequences),
+    )
 
 
 def delete_episode(db: Session, episode_id: str) -> None:
@@ -461,6 +536,7 @@ def _utterance_to_out(utt: Utterance) -> UtteranceOut:
         cue_offset_map=[CueOffsetMapItem.model_validate(item) for item in utt.cue_offset_map],
         assembly_strategy=utt.assembly_strategy,
         assembly_version=utt.assembly_version,
+        sequence_id=utt.sequence_id,
         tokens=[
             TokenOut(
                 id=tok.id,
@@ -506,6 +582,7 @@ def get_episode_utterances(db: Session, episode_id: str) -> EpisodeUtterancesRes
         select(Utterance)
         .where(Utterance.episode_id == episode_id)
         .options(selectinload(Utterance.tokens))
+        .execution_options(populate_existing=True)
         .order_by(Utterance.utterance_order.asc())
     ).all()
 
@@ -522,6 +599,7 @@ def get_utterance(db: Session, utterance_id: str) -> UtteranceOut:
         select(Utterance)
         .where(Utterance.id == utterance_id)
         .options(selectinload(Utterance.tokens))
+        .execution_options(populate_existing=True)
     )
     if utt is None:
         raise EpisodeNotFoundError(f"Utterance '{utterance_id}' not found.")

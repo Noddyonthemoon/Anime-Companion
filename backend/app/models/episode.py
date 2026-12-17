@@ -36,6 +36,9 @@ class Episode(Base):
     raw_to_display_transform_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
     assembly_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
     nlp_version: Mapped[str] = mapped_column(String(32), nullable=False, default="m1_basic_v1")
+    segmentation_version: Mapped[str] = mapped_column(String(32), nullable=False, default="seg_v1")
+    segmentation_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sequence_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -48,6 +51,9 @@ class Episode(Base):
     )
     utterances: Mapped[list["Utterance"]] = relationship(
         back_populates="episode", cascade="all, delete-orphan", order_by="Utterance.utterance_order"
+    )
+    sequences: Mapped[list["SequenceContext"]] = relationship(
+        back_populates="episode", cascade="all, delete-orphan", order_by="SequenceContext.sequence_order"
     )
     analyses: Mapped[list["ContextualAnalysis"]] = relationship(
         back_populates="episode", cascade="all, delete-orphan"
@@ -101,7 +107,9 @@ class Utterance(Base):
     cue_offset_map: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
     assembly_strategy: Mapped[str] = mapped_column(String(32), nullable=False, default="deterministic_v1")
     assembly_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
-    sequence_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    sequence_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("sequence_contexts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     grammar_matches: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
 
     episode: Mapped["Episode"] = relationship(back_populates="utterances")
@@ -152,6 +160,47 @@ class TokenAnnotation(Base):
 
     cue: Mapped["SubtitleCue"] = relationship(back_populates="tokens")
     utterance: Mapped["Utterance"] = relationship(back_populates="tokens")
+
+
+class SequenceContext(Base):
+    """Structured conversational sequence context linked to Utterances (architecture §5 Stage 4, §10)."""
+
+    __tablename__ = "sequence_contexts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    episode_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("episodes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sequence_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    utterance_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    topic: Mapped[str] = mapped_column(String(255), nullable=False)
+    tone: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    register: Mapped[str] = mapped_column(String(64), nullable=False, default="neutral")
+    emotional_progression: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+
+    participants: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    speaker_attribution: Mapped[str] = mapped_column(String(32), nullable=False, default="unavailable")
+    turn_order: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    setting_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    inferences_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    unknowns: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    structured_context_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False, default="low")
+
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    segmentation_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    segmentation_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    is_manual_override: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    episode: Mapped["Episode"] = relationship(back_populates="sequences")
 
 
 class ContextualAnalysis(Base):

@@ -41,5 +41,30 @@ unclassified). Revisit if a sense-level JLPT dataset becomes available.
 
 ## M2-03: Deterministic Grammar Pattern Detection (`confidence="low"`)
 - **Context:** `architecture.md` §5 Stage 3 and §8 specify deterministic grammar pattern detection on tokenized utterances with honest `confidence="low"` and a separate visual scale from vocabulary difficulty.
-- **Decision:** `GrammarPatternDetector` matches curated multi-token / lemma+POS rules mapped to OpenJLPT N5–N1 grammar patterns against Sudachi-tokenized utterances, storing `grammar_matches` on `Utterance` (with an idempotent SQLite column check in `init_db`) and returning UTF-16 spans in `UtteranceOut.grammar_matches`.
+- **Decision:** `GrammarPatternDetector` matches curated + OpenJLPT N5–N1 grammar patterns against Sudachi-tokenized utterances, storing `grammar_matches` on `Utterance` (with an idempotent SQLite column check in `init_db`) and returning UTF-16 spans in `UtteranceOut.grammar_matches`.
 - **Consequence:** Grammar constructions are clickable independently of individual tokens and never mixed into vocabulary difficulty colours.
+
+## M2-04: Kana-Lemma Lookup Fallback & Strict `"common in speech"` Gating
+- **Context:** Sudachi returns kana `dictionary_form()` (e.g. `ひらく`) with inflected `reading_form()` (e.g. `ヒラカ`) and kanji `normalized_form()` (e.g. `開く`) for conjugated kana verbs, which caused lemma-only lookups to miss kanji OpenJLPT/Jiten entries or match rare inflected surface homographs (e.g. `ひらか` rank `215270`, `出し` dashi broth). Additionally, `"common in speech"` must apply strictly to above-level tokens.
+- **Decision:** `JLPTService` and `FrequencyService` now index reading/form keys (`_vocab_by_reading`, `_by_form`) in addition to word and `(word, reading)` keys, and resolve in order: exact `(lemma, reading)` / `(normalized_form, kana_lemma)` → `lemma` / `normalized_form` → kana-lemma reading index → surface fallback. On the frontend, `isTokenCommonInSpeech` strictly requires `jlpt_level > learner_level` AND `frequency_rank <= threshold`.
+- **Consequence:** Kana lemmas like `ひらく` match `開く` (`N4`, Jiten rank `457`) consistently with JMdict lookup, inflected stems resolve to their base verb lemma, and below-level frequent words like `言葉` (`N5`) remain suppressed without a `"common in speech"` badge.
+
+## M3-01: Structural `turn_order` Indexing vs. Explicit Speaker Labels
+- **Context:** Most SRT and VTT subtitle files carry no speaker labels. Artificially alternating `turn_1`, `turn_2`, `turn_1` without speaker metadata creates a hallucination vector where an LLM assumes alternating speakers across consecutive lines.
+- **Decision:** When the subtitle format provides explicit speaker/voice tags (e.g. VTT `<v Alice>`), `participants` lists the observed speakers, `speaker_attribution` is `"explicit"`, and `turn_order` maps each utterance to its speaker turn index. When no speaker labels exist, `participants` is `null`, `speaker_attribution` is `"unavailable"`, and `turn_order` uses monotonically increasing structural position indices (`["turn_1", "turn_2", ...]`). Prompts explicitly forbid treating structural `turn_order` indices as distinct speakers.
+- **Consequence:** Eliminates false speaker-alternation assumptions while keeping `turn_order` deterministic and schema-consistent.
+
+## M3-02: `segmentation_hash` Inputs & Cache Invalidation
+- **Context:** Threshold changes (`sequence_max_gap_ms`, `sequence_max_utterances`) alter deterministic base grouping just as algorithm/prompt/schema version bumps do.
+- **Decision:** `compute_segmentation_hash` hashes ordered `(utterance_id, utterance.text)` pairs together with `assembly_version`, `segmentation_version`, `sequence_prompt_version`, `sequence_schema_version`, `sequence_max_gap_ms`, and `sequence_max_utterances`. Changing any version or threshold produces a new hash and invalidates downstream `SequenceContext` and `ContextualAnalysis` rows for that episode.
+- **Consequence:** Re-processing with identical config/versions is deterministic and avoids redundant LLM calls, while config tuning automatically invalidates stale caches.
+
+## M3-03: Manual Boundary Adjustment & Re-Run Behavior
+- **Context:** Users/debuggers need to fix wrong sequence boundaries without code changes (`POST /api/episodes/{id}/sequences/adjust`), and re-runs (`POST /api/episodes/{id}/segment`) must have predictable behavior.
+- **Decision:** Manual boundary adjustments (merge adjacent sequences or split at an utterance index) set `is_manual_override = True` on affected sequences, update `episode.segmentation_hash` with a boundary-layout digest (invalidating stale `ContextualAnalysis` caches), and refresh context summaries for the modified sequences. Idempotent re-runs (`force=False`) when `sequence_status == "ready"` preserve manual overrides; explicit re-segmentation (`force=True`) or a version/threshold change overwrites manual adjustments cleanly (Option B).
+- **Consequence:** Manual edits remain consistent with downstream analysis caches and never corrupt single-primary-sequence utterance membership.
+
+## M3-04: Structural Validation of Inferences & Bounded Repair Retry
+- **Context:** Relying on brittle keyword blacklists in prose fields produces false positives and false negatives, whereas structural invariants reliably enforce evidence grounding.
+- **Decision:** Pydantic validators reject literal placeholder strings (`speaker_a` / `speaker_b`), forbid non-null `participants` when `speaker_attribution == "unavailable"`, and require every `SequenceInference` to cite at least one `evidence_utterance_id` belonging to that sequence's `utterance_ids`. On malformed LLM JSON or schema validation failure, `context_generator` performs one bounded repair retry before failing recoverably without persisting partial contexts.
+- **Consequence:** Ungrounded inferences and placeholder speaker labels fail fast at validation time without false-positive keyword rejections.

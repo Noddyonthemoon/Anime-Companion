@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { isCommonInSpeech } from "../../lib/difficulty";
+import { isTokenCommonInSpeech } from "../../lib/difficulty";
 import type {
   AnalysisResponse,
   DictionaryLookupResponse,
@@ -38,7 +38,12 @@ export function AnalysisPanel({
   onRunSmokeAnalysis,
 }: AnalysisPanelProps) {
   const token = selection?.token;
-  const tokenCommonInSpeech = isCommonInSpeech(token?.frequency_rank, frequencyThreshold);
+  const tokenCommonInSpeech = token
+    ? isTokenCommonInSpeech(token, {
+        jlpt_level: learnerLevel,
+        frequency_suppress_threshold: frequencyThreshold,
+      })
+    : false;
 
   return (
     <aside

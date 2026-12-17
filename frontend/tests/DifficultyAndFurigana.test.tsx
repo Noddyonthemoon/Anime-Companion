@@ -1,10 +1,12 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
+import { AnalysisPanel } from "../components/analysis/AnalysisPanel";
 import { SubtitleReader } from "../components/subtitles/SubtitleReader";
 import {
   DEFAULT_USER_SETTINGS,
   getTokenDisplayAnnotation,
+  isTokenCommonInSpeech,
 } from "../lib/difficulty";
 import type { TokenSpan, UserSettings, Utterance } from "../types/api";
 
@@ -55,6 +57,7 @@ function makeUtterance(tokens: TokenSpan[], text: string): Utterance {
     ],
     assembly_strategy: "deterministic_v1",
     assembly_version: "v1",
+    sequence_id: null,
     tokens,
     grammar_matches: [
       {
@@ -247,4 +250,89 @@ test("test_accessibility_aria_labels_and_legend", () => {
   expect(html).toContain("pattern · low confidence");
   expect(html).toContain('aria-label="N1 vocabulary, 2+ levels above N3: 躊躇, reading ちゅうちょ"');
   expect(html).toContain("N5 · low");
+});
+
+test("test_below_level_frequent_suppressed", () => {
+  const settings: UserSettings = {
+    ...DEFAULT_USER_SETTINGS,
+    jlpt_level: "N2",
+    frequency_suppress_threshold: 2000,
+    show_all_annotations: false,
+  };
+
+  // Below-level (N5) and high-frequency (rank 235 <= 2000) word must be suppressed, NOT common
+  const belowLevelFrequent = makeToken({
+    id: "tok-kotoba",
+    surface: "言葉",
+    lemma: "言葉",
+    reading: "ことば",
+    jlpt_level_estimate: "N5",
+    frequency_rank: 235,
+    display_start_utf16: 0,
+    display_end_utf16: 2,
+    utterance_start_utf16: 0,
+    utterance_end_utf16: 2,
+  });
+
+  const ann = getTokenDisplayAnnotation(belowLevelFrequent, settings);
+  expect(ann.category).toBe("suppressed");
+  expect(ann.isCommonInSpeech).toBe(false);
+  expect(ann.isColourFlagged).toBe(false);
+  expect(ann.badgeText).toBeNull();
+  expect(ann.ariaLabel).not.toContain("common in speech");
+  expect(isTokenCommonInSpeech(belowLevelFrequent, settings)).toBe(false);
+
+  // Unclassified high-frequency word must also NOT be tagged "common in speech"
+  const unclassifiedFrequent = makeToken({
+    id: "tok-part",
+    surface: "を",
+    lemma: "を",
+    reading: "を",
+    jlpt_level_estimate: "unclassified",
+    jlpt_confidence: null,
+    frequency_rank: 4,
+  });
+  const unkAnn = getTokenDisplayAnnotation(unclassifiedFrequent, settings);
+  expect(unkAnn.category).toBe("unclassified");
+  expect(unkAnn.isCommonInSpeech).toBe(false);
+  expect(unkAnn.ariaLabel).not.toContain("common in speech");
+
+  const utterance = makeUtterance([belowLevelFrequent], "言葉");
+  const readerHtml = renderToStaticMarkup(
+    <SubtitleReader
+      episodeId="ep-1"
+      episodeTitle="Test"
+      utterances={[utterance]}
+      isLoading={false}
+      error={null}
+      selectedSelection={null}
+      settings={settings}
+      onUpdateSettings={() => {}}
+      onSelect={() => {}}
+    />
+  );
+  expect(readerHtml).toContain('data-difficulty-category="suppressed"');
+  expect(readerHtml).not.toContain(">common<");
+
+  const panelHtml = renderToStaticMarkup(
+    <AnalysisPanel
+      health={null}
+      learnerLevel="N2"
+      frequencyThreshold={2000}
+      selection={{
+        episodeId: "ep-1",
+        utterance,
+        selectionType: "word",
+        selectedText: "言葉",
+        startOffsetUtf16: 0,
+        endOffsetUtf16: 2,
+        token: belowLevelFrequent,
+      }}
+      analysis={null}
+      isLoading={false}
+      error={null}
+      onRunSmokeAnalysis={() => {}}
+    />
+  );
+  expect(panelHtml).not.toContain("common in speech");
 });
