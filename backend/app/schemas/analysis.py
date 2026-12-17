@@ -1,6 +1,20 @@
+from __future__ import annotations
+
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+FORBIDDEN_SPEAKER_RE = re.compile(r"\bspeaker_[ab]\b", re.IGNORECASE)
+HTML_SCRIPT_RE = re.compile(r"<\s*/?\s*(?:script|iframe|object|embed|style|svg|img|a|div|span|p|br|b|i)\b[^>]*>|on\w+\s*=", re.IGNORECASE)
+
+
+def sanitize_and_check_text(value: str, field_name: str) -> str:
+    if FORBIDDEN_SPEAKER_RE.search(value):
+        raise ValueError(f"Forbidden speaker placeholder in {field_name}.")
+    if HTML_SCRIPT_RE.search(value):
+        raise ValueError(f"HTML/script markup is forbidden in {field_name}.")
+    return value
 
 
 class SpanUtf16(BaseModel):
@@ -18,6 +32,10 @@ class AnalysisRequest(BaseModel):
     end_offset_utf16: int | None = Field(default=None, ge=0)
     learner_level: Literal["N5", "N4", "N3", "N2", "N1"] = "N3"
     tier: Literal["quick", "deep"] = "quick"
+
+
+class DeepAnalysisRequest(BaseModel):
+    learner_level: Literal["N5", "N4", "N3", "N2", "N1"] = "N3"
 
 
 class SelectionInfo(BaseModel):
@@ -61,8 +79,221 @@ class ExampleItem(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+# ---------------------------------------------------------------------------
+# Flat Gemini-compatible structured-output schemas (Clarification #4)
+# No arbitrary unions, no recursion, no custom validators embedded in schema.
+# ---------------------------------------------------------------------------
+
+
+class GeminiNuanceSchema(BaseModel):
+    tone: list[str]
+    register_label: str = Field(alias="register")
+    pragmatic_function: str
+    confidence: str
+    evidence_utterance_ids: list[str]
+
+    model_config = {"populate_by_name": True}
+
+
+class GeminiGrammarSchema(BaseModel):
+    pattern: str
+    function: str
+    level_estimate: str
+    confidence: str
+
+
+class GeminiExampleSchema(BaseModel):
+    sentence: str
+    reading: str | None = None
+    translation: str
+    usage_note: str
+    sense: str
+    register_label: str = Field(alias="register")
+
+    model_config = {"populate_by_name": True}
+
+
+class GeminiCoreOutputSchema(BaseModel):
+    """Flat, Gemini response_schema-compatible core output model (level-independent)."""
+
+    lemma: str
+    reading: str | None = None
+    contextual_meaning: str
+    literal_meaning: str | None = None
+    natural_translation: str
+    why_this_expression: str
+    why_not_alternatives: list[str]
+    alternative_note: str | None = None
+    nuance: GeminiNuanceSchema
+    grammar: list[GeminiGrammarSchema]
+    examples: list[GeminiExampleSchema]
+    other_important_uses: list[str]
+    related_expressions: list[str]
+
+
+class AnalysisCorePayload(BaseModel):
+    """Post-parse validated level-independent core analysis stored in ContextualAnalysis."""
+
+    lemma: str = Field(min_length=1, max_length=255)
+    reading: str | None = Field(default=None, max_length=255)
+    contextual_meaning: str = Field(min_length=1, max_length=2000)
+    literal_meaning: str | None = Field(default=None, max_length=1000)
+    natural_translation: str = Field(min_length=1, max_length=1000)
+    why_this_expression: str = Field(min_length=1, max_length=2000)
+    why_not_alternatives: list[str] = Field(default_factory=list)
+    alternative_note: str | None = Field(default=None, max_length=500)
+    nuance: NuanceInfo
+    grammar: list[GrammarItem] = Field(default_factory=list)
+    examples: list[ExampleItem] = Field(default_factory=list)
+    other_important_uses: list[str] = Field(default_factory=list)
+    related_expressions: list[str] = Field(default_factory=list)
+
+
+def validate_core_payload(
+    raw_output: GeminiCoreOutputSchema,
+    tier: Literal["quick", "deep"],
+    has_confusable: bool,
+    allowed_evidence_ids: set[str],
+    provider_name: str,
+) -> AnalysisCorePayload:
+    """Run semantic validators post-parse (evidence, confusables, HTML/script, speakers)."""
+    sanitize_and_check_text(raw_output.lemma, "lemma")
+    if raw_output.reading:
+        sanitize_and_check_text(raw_output.reading, "reading")
+    sanitize_and_check_text(raw_output.contextual_meaning, "contextual_meaning")
+    if raw_output.literal_meaning:
+        sanitize_and_check_text(raw_output.literal_meaning, "literal_meaning")
+    sanitize_and_check_text(raw_output.natural_translation, "natural_translation")
+    sanitize_and_check_text(raw_output.why_this_expression, "why_this_expression")
+    if raw_output.alternative_note:
+        sanitize_and_check_text(raw_output.alternative_note, "alternative_note")
+
+    for idx, item in enumerate(raw_output.why_not_alternatives):
+        sanitize_and_check_text(item, f"why_not_alternatives[{idx}]")
+    for idx, item in enumerate(raw_output.other_important_uses):
+        sanitize_and_check_text(item, f"other_important_uses[{idx}]")
+    for idx, item in enumerate(raw_output.related_expressions):
+        sanitize_and_check_text(item, f"related_expressions[{idx}]")
+
+    # Enforce constrained alternatives rule (§8.3)
+    alternatives = [a.strip() for a in raw_output.why_not_alternatives if a.strip()]
+    if not has_confusable:
+        if alternatives:
+            raise ValueError(
+                "why_not_alternatives must be empty when selection does not match a ConfusableEntry."
+            )
+        alternative_note = "no clearly more natural alternative."
+    else:
+        alternative_note = raw_output.alternative_note
+
+    # Validate nuance + evidence_utterance_ids
+    nuance_conf_raw = raw_output.nuance.confidence.strip().lower()
+    nuance_conf: Literal["low", "medium", "high"] = (
+        nuance_conf_raw if nuance_conf_raw in {"low", "medium", "high"} else "low"
+    )
+    sanitize_and_check_text(raw_output.nuance.pragmatic_function, "nuance.pragmatic_function")
+    sanitize_and_check_text(raw_output.nuance.register_label, "nuance.register")
+    for t in raw_output.nuance.tone:
+        sanitize_and_check_text(t, "nuance.tone")
+
+    ev_ids = [eid for eid in raw_output.nuance.evidence_utterance_ids if eid]
+    if allowed_evidence_ids:
+        ev_ids = [eid for eid in ev_ids if eid in allowed_evidence_ids]
+        if not ev_ids:
+            raise ValueError(
+                "nuance.evidence_utterance_ids must cite at least one valid utterance_id in scope."
+            )
+
+    nuance = NuanceInfo(
+        tone=raw_output.nuance.tone or ["conversational"],
+        register=raw_output.nuance.register_label or "neutral",
+        pragmatic_function=raw_output.nuance.pragmatic_function,
+        confidence=nuance_conf,
+        evidence_utterance_ids=ev_ids,
+    )
+
+    grammar_items: list[GrammarItem] = []
+    for g in raw_output.grammar:
+        sanitize_and_check_text(g.pattern, "grammar.pattern")
+        sanitize_and_check_text(g.function, "grammar.function")
+        g_conf_raw = g.confidence.strip().lower()
+        g_conf: Literal["low", "medium", "high"] = (
+            g_conf_raw if g_conf_raw in {"low", "medium", "high"} else "low"
+        )
+        grammar_items.append(
+            GrammarItem(
+                pattern=g.pattern,
+                function=g.function,
+                level_estimate=g.level_estimate or "unclassified",
+                confidence=g_conf,
+            )
+        )
+
+    max_examples = 2 if tier == "quick" else 4
+    examples: list[ExampleItem] = []
+    for ex in raw_output.examples[:max_examples]:
+        sanitize_and_check_text(ex.sentence, "examples.sentence")
+        sanitize_and_check_text(ex.translation, "examples.translation")
+        sanitize_and_check_text(ex.usage_note, "examples.usage_note")
+        if ex.reading:
+            sanitize_and_check_text(ex.reading, "examples.reading")
+        examples.append(
+            ExampleItem(
+                sentence=ex.sentence,
+                reading=ex.reading,
+                translation=ex.translation,
+                usage_note=ex.usage_note,
+                sense=ex.sense or "contextual",
+                register=ex.register_label or "colloquial",
+                source_type="ai_generated",
+                source_name=(
+                    "MockProvider (AI-generated example)"
+                    if provider_name == "mock"
+                    else "Gemini (AI-generated example)"
+                ),
+                source_url=None,
+                licence=None,
+            )
+        )
+
+    return AnalysisCorePayload(
+        lemma=raw_output.lemma,
+        reading=raw_output.reading,
+        contextual_meaning=raw_output.contextual_meaning,
+        literal_meaning=raw_output.literal_meaning,
+        natural_translation=raw_output.natural_translation,
+        why_this_expression=raw_output.why_this_expression,
+        why_not_alternatives=alternatives if tier == "deep" and has_confusable else [],
+        alternative_note=alternative_note,
+        nuance=nuance,
+        grammar=grammar_items,
+        examples=examples,
+        other_important_uses=(raw_output.other_important_uses if tier == "deep" else []),
+        related_expressions=(raw_output.related_expressions if tier == "deep" else []),
+    )
+
+
+class OverlayTokenItem(BaseModel):
+    surface: str
+    lemma: str
+    reading: str | None = None
+    jlpt_level_estimate: str | None = None
+    frequency_rank: int | None = None
+    common_in_speech: bool = False
+
+
+class LearnerOverlayOut(BaseModel):
+    learner_level: Literal["N5", "N4", "N3", "N2", "N1"]
+    known_vocab_hash: str
+    above_level_items: list[OverlayTokenItem] = Field(default_factory=list)
+    suppressed_items: list[str] = Field(default_factory=list)
+    learner_notes: list[str] = Field(default_factory=list)
+    overlay_cached: bool = False
+
+
 class AnalysisResponse(BaseModel):
     id: str
+    core_analysis_id: str | None = None
     episode_id: str | None = None
     utterance_id: str | None = None
     provider: str
@@ -76,9 +307,13 @@ class AnalysisResponse(BaseModel):
     natural_translation: str
     why_this_expression: str
     why_not_alternatives: list[str]
+    alternative_note: str | None = None
+    matched_confusable_canonical: str | None = None
     nuance: NuanceInfo
     grammar: list[GrammarItem]
     examples: list[ExampleItem]
     other_important_uses: list[str]
     related_expressions: list[str]
+    learner_notes: list[str] = Field(default_factory=list)
+    overlay: LearnerOverlayOut | None = None
     disclaimer: str | None = None

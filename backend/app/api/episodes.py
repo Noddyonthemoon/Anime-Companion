@@ -34,6 +34,7 @@ from app.services.segmentation import (
     get_episode_contexts,
     segment_episode,
 )
+from app.services.llm import LLMAnalysisError, LLMConfigurationError
 from app.services.subtitles.encoding import SubtitleEncodingError
 from app.services.subtitles.parser import SubtitleParseError
 from app.services.subtitles.validator import SubtitleValidationError
@@ -198,7 +199,7 @@ def adjust_episode_sequence_boundary(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    except SegmentationError as exc:
+    except (SegmentationError, LLMAnalysisError, LLMConfigurationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Boundary adjustment context refresh failed: {exc}",

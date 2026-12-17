@@ -21,6 +21,7 @@ interface SubtitleReaderProps {
   utterances: Utterance[];
   sequences?: SequenceContext[];
   sequenceStatus?: string;
+  sequenceError?: string | null;
   activeSequenceIndex?: number;
   sequenceBusy?: boolean;
   isLoading: boolean;
@@ -40,6 +41,7 @@ export function SubtitleReader({
   utterances,
   sequences = [],
   sequenceStatus = "pending",
+  sequenceError = null,
   activeSequenceIndex = 0,
   sequenceBusy = false,
   isLoading,
@@ -182,6 +184,7 @@ export function SubtitleReader({
         sequences={sequences}
         activeSequenceIndex={activeSequenceIndex}
         sequenceStatus={sequenceStatus}
+        sequenceError={sequenceError}
         isBusy={sequenceBusy}
         selectedSelection={selectedSelection}
         onSelectSequence={onSelectSequence ?? (() => {})}

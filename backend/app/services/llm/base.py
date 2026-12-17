@@ -6,7 +6,19 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Literal
 
-from app.schemas.analysis import AnalysisRequest, AnalysisResponse
+from app.schemas.analysis import AnalysisCorePayload, AnalysisRequest, AnalysisResponse
+
+
+class LLMConfigurationError(RuntimeError):
+    """Raised when a configured LLM provider cannot be initialized or authenticated."""
+
+
+class LLMAnalysisError(RuntimeError):
+    """Recoverable error raised when contextual analysis generation fails."""
+
+
+class LLMQuotaExhaustedError(LLMAnalysisError):
+    """Raised when provider quota/rate-limit is exhausted and cooldown is active."""
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,38 @@ class SequenceInputItem:
     suggested_label: str | None = None
 
 
+@dataclass(frozen=True)
+class AnalysisPromptContext:
+    tier: Literal["quick", "deep"]
+    selection_type: Literal["word", "phrase", "grammar", "utterance"]
+    selected_text: str
+    lemma: str
+    reading: str | None
+    utterance_id: str | None
+    utterance_text: str
+    neighbour_utterances: tuple[tuple[str, str], ...]
+    sequence_summary: str | None
+    sequence_topic: str | None
+    sequence_register: str | None
+    dictionary_senses: tuple[str, ...]
+    confusable_canonical: str | None
+    confusable_alternatives: tuple[str, ...]
+    confusable_notes: str | None
+    target_example_count: int
+    allowed_evidence_ids: frozenset[str]
+    system_instruction: str
+    prompt_text: str
+    estimated_prompt_tokens: int
+    trimmed_sections: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AnalysisGenerationResult:
+    payload: AnalysisCorePayload
+    actual_model: str
+    usage: LLMUsageStats
+
+
 class LLMProvider(ABC):
     provider_name: str
     model_name: str
@@ -48,6 +92,13 @@ class LLMProvider(ABC):
         utterance_text: str | None = None,
     ) -> AnalysisResponse:
         """Generate a schema-valid contextual analysis response."""
+
+    @abstractmethod
+    def generate_contextual_analysis(
+        self,
+        ctx: AnalysisPromptContext,
+    ) -> AnalysisGenerationResult:
+        """Generate a level-independent AnalysisCorePayload with bounded repair retry."""
 
     @abstractmethod
     def review_base_groups(

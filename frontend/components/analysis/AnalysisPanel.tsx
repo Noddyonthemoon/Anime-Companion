@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import { isTokenCommonInSpeech } from "../../lib/difficulty";
 import type {
   AnalysisResponse,
@@ -22,7 +22,18 @@ interface AnalysisPanelProps {
   dictionaryLoading?: boolean;
   dictionaryError?: string | null;
   onRunSmokeAnalysis: () => void;
+  onGoDeeper?: () => void;
 }
+
+type SectionKey = "alternatives" | "nuance" | "grammar" | "examples" | "more_uses";
+
+const DEFAULT_EXPANDED: Record<SectionKey, boolean> = {
+  alternatives: false,
+  nuance: false,
+  grammar: false,
+  examples: true,
+  more_uses: false,
+};
 
 export function AnalysisPanel({
   health,
@@ -36,7 +47,30 @@ export function AnalysisPanel({
   dictionaryLoading = false,
   dictionaryError = null,
   onRunSmokeAnalysis,
+  onGoDeeper,
 }: AnalysisPanelProps) {
+  const [expandedBySelection, setExpandedBySelection] = useState<
+    Record<string, Record<SectionKey, boolean>>
+  >({});
+
+  const selectionKey = selection
+    ? `${selection.utterance.id}:${selection.selectionType}:${selection.startOffsetUtf16}-${selection.endOffsetUtf16}`
+    : "standalone";
+  const expanded = expandedBySelection[selectionKey] ?? DEFAULT_EXPANDED;
+
+  function toggleSection(section: SectionKey) {
+    setExpandedBySelection((prev) => {
+      const current = prev[selectionKey] ?? DEFAULT_EXPANDED;
+      return {
+        ...prev,
+        [selectionKey]: {
+          ...current,
+          [section]: !current[section],
+        },
+      };
+    });
+  }
+
   const token = selection?.token;
   const tokenCommonInSpeech = token
     ? isTokenCommonInSpeech(token, {
@@ -44,6 +78,15 @@ export function AnalysisPanel({
         frequency_suppress_threshold: frequencyThreshold,
       })
     : false;
+
+  const isQuotaError =
+    error !== null &&
+    (error.toLowerCase().includes("quota") || error.includes("429"));
+  const isConfigError =
+    error !== null &&
+    (error.includes("GEMINI_API_KEY") ||
+      error.toLowerCase().includes("api key") ||
+      error.includes("503"));
 
   return (
     <aside
@@ -54,12 +97,12 @@ export function AnalysisPanel({
         <div>
           <h2 className="text-sm font-semibold text-slate-900">Contextual Companion</h2>
           <p className="text-xs text-slate-500">
-            Local dictionary + NLP · Display filter {learnerLevel}
+            Two-tier analysis + local JMdict · Level {learnerLevel}
           </p>
         </div>
         {health && (
           <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
-            {health.llm_provider} mode
+            {health.llm_provider} · {health.llm_model}
           </span>
         )}
       </div>
@@ -68,9 +111,7 @@ export function AnalysisPanel({
         <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
           <p className="text-sm text-slate-700">
             Select any utterance, grammar pattern, or word on the left to inspect local JMdict
-            senses, JLPT/frequency estimates, and run a{" "}
-            <code className="rounded bg-slate-200/70 px-1 py-0.5 text-xs">LLM_PROVIDER=mock</code>{" "}
-            smoke analysis.
+            senses and run a two-tier contextual explanation.
           </p>
           <button
             type="button"
@@ -78,7 +119,7 @@ export function AnalysisPanel({
             disabled={isLoading}
             className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
           >
-            {isLoading ? "Running smoke check..." : "Run M0 Mock Smoke Check"}
+            {isLoading ? "Running analysis..." : "Run Sample Quick Analysis"}
           </button>
         </div>
       ) : (
@@ -170,7 +211,7 @@ export function AnalysisPanel({
                       No JMdict entries found for &ldquo;{dictionaryResult.query}&rdquo;.
                     </p>
                   ) : (
-                    <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                    <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
                       {dictionaryResult.entries.slice(0, 3).map((entry) => (
                         <div
                           key={entry.jmdict_id}
@@ -221,67 +262,262 @@ export function AnalysisPanel({
               )}
             </div>
           )}
+        </div>
+      )}
 
-          <button
-            type="button"
-            onClick={onRunSmokeAnalysis}
-            disabled={isLoading}
-            className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-          >
-            {isLoading ? "Analyzing..." : "Analyze Selection (Mock Provider)"}
-          </button>
+      {isLoading && (
+        <div
+          aria-label="Loading contextual analysis"
+          className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2 animate-pulse"
+        >
+          <div className="h-4 w-2/3 rounded bg-slate-200" />
+          <div className="h-3 w-full rounded bg-slate-200" />
+          <div className="h-3 w-5/6 rounded bg-slate-200" />
         </div>
       )}
 
       {error && (
-        <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-          Analysis unavailable ({error}). The subtitle reading view remains fully usable.
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-2"
+        >
+          <p className="font-semibold">
+            {isQuotaError
+              ? "Free-tier quota reached"
+              : isConfigError
+                ? "LLM provider configuration needed"
+                : "Contextual analysis temporarily unavailable"}
+          </p>
+          <p>{error}</p>
+          <p className="text-[11px] text-amber-800">
+            The subtitle reading view and local JMdict dictionary remain fully usable.
+          </p>
+          <button
+            type="button"
+            onClick={onRunSmokeAnalysis}
+            disabled={isLoading}
+            className="rounded-md border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+          >
+            Retry Analysis
+          </button>
         </div>
       )}
 
       {analysis && (
         <div className="space-y-3 border-t border-slate-100 pt-3 text-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-700">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-slate-900">
               {analysis.natural_translation}
             </span>
-            <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
-              {analysis.cached ? "cached" : "fresh"} · {analysis.provider}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="rounded bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-700">
+                {analysis.tier} tier
+              </span>
+              <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
+                {analysis.cached ? "cached" : "fresh"} · {analysis.provider}/{analysis.model}
+              </span>
+            </div>
           </div>
 
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Contextual Meaning
-            </h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-800">
-              {analysis.contextual_meaning}
-            </p>
-          </div>
-
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Why This Expression
-            </h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-700">
-              {analysis.why_this_expression}
-            </p>
-          </div>
-
-          {analysis.examples.length > 0 && (
+          <div className="space-y-2">
             <div>
               <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Mock Example
+                Contextual Meaning
               </h3>
-              <div className="mt-1 rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-xs space-y-1">
-                <p className="font-medium text-slate-900">{analysis.examples[0].sentence}</p>
-                <p className="text-slate-600">{analysis.examples[0].translation}</p>
-                <p className="text-[11px] text-slate-500">
-                  {analysis.examples[0].source_name} · {analysis.examples[0].register}
-                </p>
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-800">
+                {analysis.contextual_meaning}
+              </p>
+            </div>
+
+            {analysis.literal_meaning && (
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Literal Meaning
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">{analysis.literal_meaning}</p>
               </div>
+            )}
+
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Why This Expression
+              </h3>
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-700">
+                {analysis.why_this_expression}
+              </p>
+            </div>
+          </div>
+
+          {analysis.learner_notes && analysis.learner_notes.length > 0 && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs space-y-1">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                Learner Overlay ({analysis.overlay?.learner_level ?? learnerLevel})
+              </h3>
+              <ul className="list-disc list-inside space-y-0.5 text-slate-700">
+                {analysis.learner_notes.map((note, idx) => (
+                  <li key={idx}>{note}</li>
+                ))}
+              </ul>
             </div>
           )}
+
+          {analysis.tier === "quick" && onGoDeeper && (
+            <button
+              type="button"
+              onClick={onGoDeeper}
+              disabled={isLoading}
+              className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {isLoading ? "Loading deep tier..." : "Go deeper (alternatives, nuance & 4 examples)"}
+            </button>
+          )}
+
+          <div className="space-y-1.5 pt-1">
+            {/* Examples section */}
+            <div className="rounded-lg border border-slate-200">
+              <button
+                type="button"
+                aria-expanded={expanded.examples}
+                onClick={() => toggleSection("examples")}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <span>Examples ({analysis.examples.length})</span>
+                <span>{expanded.examples ? "−" : "+"}</span>
+              </button>
+              {expanded.examples && (
+                <div className="border-t border-slate-100 p-2.5 space-y-2">
+                  {analysis.examples.map((ex, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-md bg-slate-50 border border-slate-200 p-2 text-xs space-y-0.5"
+                    >
+                      <p className="font-medium text-slate-900">{ex.sentence}</p>
+                      <p className="text-slate-600">{ex.translation}</p>
+                      <p className="text-[11px] text-slate-500">
+                        {ex.source_type === "ai_generated" ? "AI-generated" : ex.source_name} ·{" "}
+                        {ex.register}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Alternatives section */}
+            <div className="rounded-lg border border-slate-200">
+              <button
+                type="button"
+                aria-expanded={expanded.alternatives}
+                onClick={() => toggleSection("alternatives")}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <span>
+                  Why Not Alternatives ({analysis.why_not_alternatives.length})
+                </span>
+                <span>{expanded.alternatives ? "−" : "+"}</span>
+              </button>
+              {expanded.alternatives && (
+                <div className="border-t border-slate-100 p-2.5 text-xs text-slate-700 space-y-1">
+                  {analysis.why_not_alternatives.length > 0 ? (
+                    <ul className="list-disc list-inside space-y-1">
+                      {analysis.why_not_alternatives.map((alt, idx) => (
+                        <li key={idx}>{alt}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-slate-500 italic">
+                      {analysis.alternative_note || "no clearly more natural alternative."}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Nuance & Pragmatics section */}
+            <div className="rounded-lg border border-slate-200">
+              <button
+                type="button"
+                aria-expanded={expanded.nuance}
+                onClick={() => toggleSection("nuance")}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <span>Nuance &amp; Pragmatics ({analysis.nuance.register})</span>
+                <span>{expanded.nuance ? "−" : "+"}</span>
+              </button>
+              {expanded.nuance && (
+                <div className="border-t border-slate-100 p-2.5 text-xs text-slate-700 space-y-1">
+                  <p>
+                    Tone: {analysis.nuance.tone.join(", ")} · Confidence:{" "}
+                    {analysis.nuance.confidence}
+                  </p>
+                  <p>{analysis.nuance.pragmatic_function}</p>
+                </div>
+              )}
+            </div>
+
+            {/* Grammar section */}
+            {analysis.grammar.length > 0 && (
+              <div className="rounded-lg border border-slate-200">
+                <button
+                  type="button"
+                  aria-expanded={expanded.grammar}
+                  onClick={() => toggleSection("grammar")}
+                  className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <span>Grammar Notes ({analysis.grammar.length})</span>
+                  <span>{expanded.grammar ? "−" : "+"}</span>
+                </button>
+                {expanded.grammar && (
+                  <div className="border-t border-slate-100 p-2.5 text-xs text-slate-700 space-y-1.5">
+                    {analysis.grammar.map((g, idx) => (
+                      <div key={idx}>
+                        <p className="font-medium text-slate-900">
+                          {g.pattern} ({g.level_estimate} · {g.confidence} confidence)
+                        </p>
+                        <p className="text-slate-600">{g.function}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Other Uses & Related Expressions (Deep tier) */}
+            {(analysis.other_important_uses.length > 0 ||
+              analysis.related_expressions.length > 0) && (
+              <div className="rounded-lg border border-slate-200">
+                <button
+                  type="button"
+                  aria-expanded={expanded.more_uses}
+                  onClick={() => toggleSection("more_uses")}
+                  className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <span>Other Uses &amp; Related Expressions</span>
+                  <span>{expanded.more_uses ? "−" : "+"}</span>
+                </button>
+                {expanded.more_uses && (
+                  <div className="border-t border-slate-100 p-2.5 text-xs text-slate-700 space-y-2">
+                    {analysis.other_important_uses.length > 0 && (
+                      <div>
+                        <p className="font-semibold text-slate-800">Other uses</p>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {analysis.other_important_uses.map((u, idx) => (
+                            <li key={idx}>{u}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {analysis.related_expressions.length > 0 && (
+                      <div>
+                        <p className="font-semibold text-slate-800">Related</p>
+                        <p>{analysis.related_expressions.join(" · ")}</p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {analysis.disclaimer && (
             <p className="text-[11px] text-slate-500 italic">{analysis.disclaimer}</p>

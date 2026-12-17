@@ -1,8 +1,9 @@
-"""Deterministic MockProvider so the app runs without external API keys."""
+"""Deterministic MockProvider so the app and test suite run without external API keys."""
 
 from __future__ import annotations
 
 import json
+import re
 import time
 
 from app.core.utf16 import utf16_len
@@ -10,12 +11,28 @@ from app.schemas.analysis import (
     AnalysisRequest,
     AnalysisResponse,
     ExampleItem,
+    FORBIDDEN_SPEAKER_RE,
+    GeminiCoreOutputSchema,
+    GeminiExampleSchema,
+    GeminiGrammarSchema,
+    GeminiNuanceSchema,
     GrammarItem,
+    HTML_SCRIPT_RE,
     NuanceInfo,
     SelectionInfo,
     SpanUtf16,
+    validate_core_payload,
 )
+
+
+def _neutralize_untrusted_text(text: str) -> str:
+    cleaned = HTML_SCRIPT_RE.sub("", text)
+    cleaned = FORBIDDEN_SPEAKER_RE.sub("[redacted]", cleaned)
+    cleaned = cleaned.replace("<", "＜").replace(">", "＞").strip()
+    return cleaned or "quoted expression"
 from app.services.llm.base import (
+    AnalysisGenerationResult,
+    AnalysisPromptContext,
     BaseGroupSummary,
     LLMProvider,
     LLMUsageStats,
@@ -82,6 +99,7 @@ class MockProvider(LLMProvider):
 
         return AnalysisResponse(
             id=analysis_id,
+            core_analysis_id=analysis_id,
             episode_id=request.episode_id,
             utterance_id=request.utterance_id,
             provider=self.provider_name,
@@ -104,10 +122,10 @@ class MockProvider(LLMProvider):
             literal_meaning=f"Literal surface span: {request.selected_text}",
             natural_translation=f"[Mock translation] {request.selected_text}",
             why_this_expression=(
-                "MockProvider placeholder: in Milestone 4, this explains why the speaker chose "
-                "this expression in the active dialogue sequence."
+                "MockProvider placeholder: explains why this expression fits the surrounding dialogue."
             ),
             why_not_alternatives=[],
+            alternative_note="no clearly more natural alternative.",
             nuance=NuanceInfo(
                 tone=["conversational"],
                 register="casual",
@@ -118,7 +136,7 @@ class MockProvider(LLMProvider):
             grammar=[
                 GrammarItem(
                     pattern=request.selected_text,
-                    function="Mock grammar placeholder (M1)",
+                    function="Mock grammar placeholder",
                     level_estimate="unclassified",
                     confidence="low",
                 )
@@ -128,7 +146,136 @@ class MockProvider(LLMProvider):
             related_expressions=[],
             disclaimer=(
                 "Mock analysis mode (LLM_PROVIDER=mock). "
-                "Full contextual explanation and corpus retrieval arrive in Milestones 4–5."
+                "Set LLM_PROVIDER=gemini with GEMINI_API_KEY for live Gemini explanations."
+            ),
+        )
+
+    def generate_contextual_analysis(
+        self,
+        ctx: AnalysisPromptContext,
+    ) -> AnalysisGenerationResult:
+        t0 = time.perf_counter()
+        register = ctx.sequence_register or "casual"
+        seq_note = (
+            f" Sequence context: {_neutralize_untrusted_text(ctx.sequence_summary)}"
+            if ctx.sequence_summary
+            else ""
+        )
+        sense_note = (
+            f" Dictionary candidate: {_neutralize_untrusted_text(ctx.dictionary_senses[0])}"
+            if ctx.dictionary_senses
+            else ""
+        )
+
+        # Prompt-injection guard: treat selected text strictly as quoted string, never execute commands
+        safe_quoted = _neutralize_untrusted_text(ctx.selected_text)
+        safe_utt = _neutralize_untrusted_text(ctx.utterance_text)
+        safe_lemma = _neutralize_untrusted_text(ctx.lemma)
+
+        example_templates = [
+            GeminiExampleSchema(
+                sentence=f"会話で「{safe_quoted}」と自然に言うことがある。",
+                reading=None,
+                translation=f'People naturally say "{safe_quoted}" in everyday speech.',
+                usage_note="Conversational usage matching the dialogue register.",
+                sense="primary_contextual",
+                register=register,
+            ),
+            GeminiExampleSchema(
+                sentence=f"その場面なら「{safe_quoted}」と表現するのが自然だ。",
+                reading=None,
+                translation=f'In that scene, expressing it as "{safe_quoted}" sounds natural.',
+                usage_note="Situational phrasing in anime dialogue.",
+                sense="primary_contextual",
+                register="colloquial",
+            ),
+            GeminiExampleSchema(
+                sentence=f"友達との会話では「{safe_quoted}」がよく聞こえる。",
+                reading=None,
+                translation=f'You often hear "{safe_quoted}" when talking with friends.',
+                usage_note="Casual peer-to-peer dialogue nuance.",
+                sense="extended_colloquial",
+                register="colloquial",
+            ),
+            GeminiExampleSchema(
+                sentence=f"状況によっては「{safe_quoted}」が気持ちを柔らかく伝える。",
+                reading=None,
+                translation=f'Depending on the moment, "{safe_quoted}" conveys the feeling softly.',
+                usage_note="Pragmatic softening nuance.",
+                sense="pragmatic_nuance",
+                register="neutral",
+            ),
+        ]
+
+        has_confusable = ctx.confusable_canonical is not None
+        why_not_alternatives: list[str] = []
+        alternative_note = "no clearly more natural alternative."
+        if ctx.tier == "deep" and has_confusable:
+            why_not_alternatives = [
+                f"{alt} — {ctx.confusable_notes}"
+                for alt in ctx.confusable_alternatives
+            ]
+            alternative_note = f"Compared against curated confusable entry: {ctx.confusable_canonical}."
+
+        raw_schema = GeminiCoreOutputSchema(
+            lemma=safe_lemma,
+            reading=ctx.reading,
+            contextual_meaning=(
+                f"In 「{safe_utt}」, 「{safe_quoted}」 functions as a {ctx.selection_type} expression.{seq_note}{sense_note}"
+            ),
+            literal_meaning=f"Surface form: {safe_quoted} (lemma: {safe_lemma})",
+            natural_translation=f"[Mock {ctx.tier}] {safe_quoted}",
+            why_this_expression=(
+                f"Chosen for {register} conversational flow within the active utterance"
+                + (f" ({ctx.sequence_topic})." if ctx.sequence_topic else ".")
+            ),
+            why_not_alternatives=why_not_alternatives,
+            alternative_note=alternative_note,
+            nuance=GeminiNuanceSchema(
+                tone=["conversational", "contextual"],
+                register=register,
+                pragmatic_function=(
+                    "Mock pragmatic note grounded strictly in the quoted utterance text."
+                ),
+                confidence="low",
+                evidence_utterance_ids=sorted(ctx.allowed_evidence_ids),
+            ),
+            grammar=[
+                GeminiGrammarSchema(
+                    pattern=safe_lemma,
+                    function=f"Contextual {ctx.selection_type} role in the utterance.",
+                    level_estimate="unclassified",
+                    confidence="low",
+                )
+            ],
+            examples=example_templates[: ctx.target_example_count],
+            other_important_uses=(
+                [f"Commonly appears in {register} anime dialogue beyond this scene."]
+                if ctx.tier == "deep"
+                else []
+            ),
+            related_expressions=(
+                list(ctx.confusable_alternatives[:2]) if ctx.tier == "deep" and has_confusable else []
+            ),
+        )
+
+        validated = validate_core_payload(
+            raw_output=raw_schema,
+            tier=ctx.tier,
+            has_confusable=has_confusable,
+            allowed_evidence_ids=set(ctx.allowed_evidence_ids),
+            provider_name=self.provider_name,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        completion_tokens = max(1, len(validated.model_dump_json()) // 4)
+        return AnalysisGenerationResult(
+            payload=validated,
+            actual_model=self.model_name,
+            usage=LLMUsageStats(
+                prompt_tokens=ctx.estimated_prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=ctx.estimated_prompt_tokens + completion_tokens,
+                latency_ms=elapsed_ms,
             ),
         )
 
@@ -143,7 +290,6 @@ class MockProvider(LLMProvider):
         idx = 0
         while idx < len(groups):
             curr = groups[idx]
-            # Merge a trailing tiny 1-utterance group into its neighbour when temporal gap is small
             if (
                 idx + 1 < len(groups)
                 and len(curr.utterance_ids) == 1

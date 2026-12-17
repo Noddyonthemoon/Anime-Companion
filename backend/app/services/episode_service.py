@@ -237,7 +237,7 @@ def create_episode_from_upload(
             subtitle_format=subtitle_format,
             encoding_used=encoding_result.detected_encoding,
             language="ja",
-            status="preprocessing",
+            status="ready",
             parser_version=PARSER_VERSION,
             raw_to_display_transform_version=TRANSFORM_VERSION,
             assembly_version=ASSEMBLY_VERSION,
@@ -422,22 +422,9 @@ def create_episode_from_upload(
             stored_path.unlink(missing_ok=True)
         raise
 
-    seq_count = 0
-    try:
-        ctx_res = segment_episode(
-            db=db,
-            episode_id=episode_id,
-            settings=settings,
-            skip_sequence_context=skip_sequence_context,
-        )
-        seq_count = ctx_res.sequence_count
-    except SegmentationError:
-        # Subtitle reading + deterministic M2 NLP remain usable if sequence LLM stage fails
-        seq_count = 0
-
-    db.refresh(episode)
-    episode_out = get_episode(db, episode_id)
-    return episode_out
+    # Upload is 100% deterministic (parsing, utterance assembly, M2 NLP).
+    # Sequence context generation (LLM) is explicitly user-triggered via POST /api/episodes/{id}/segment.
+    return get_episode(db, episode_id)
 
 
 def list_episodes(db: Session) -> list[EpisodeOut]:

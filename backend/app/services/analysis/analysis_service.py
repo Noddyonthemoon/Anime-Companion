@@ -1,0 +1,705 @@
+"""Two-tier contextual analysis service with core/overlay split, coalescing, and concurrency caps."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future
+import hashlib
+import json
+import threading
+import uuid
+from typing import Literal
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.config import Settings
+from app.core.utf16 import slice_utf16, utf16_len
+from app.models.episode import (
+    ContextualAnalysis,
+    Episode,
+    SequenceContext,
+    SubtitleCue,
+    TokenAnnotation,
+    Utterance,
+)
+from app.schemas.analysis import (
+    AnalysisCorePayload,
+    AnalysisRequest,
+    AnalysisResponse,
+    LearnerOverlayOut,
+    SelectionInfo,
+    SpanUtf16,
+)
+from app.services.analysis.overlay_service import compute_known_vocab_hash, get_or_compute_learner_overlay
+from app.services.analysis.prompt_builder import (
+    AnalysisBudgetExceededError,
+    build_analysis_prompt_context,
+)
+from app.services.confusables import ConfusableMatch, get_confusables_service
+from app.services.dictionary import get_dictionary_service
+from app.services.llm import (
+    LLMAnalysisError,
+    LLMProvider,
+    get_llm_provider,
+)
+from app.services.llm.base import AnalysisGenerationResult
+from app.services.llm.gemini_provider import is_model_in_cooldown
+
+
+class AnalysisValidationError(ValueError):
+    """Raised when the requested selection span cannot be validated against stored utterance text."""
+
+
+class AnalysisNotFoundError(LookupError):
+    """Raised when an analysis_id does not exist."""
+
+
+_COALESCE_LOCK = threading.Lock()
+_INFLIGHT_FUTURES: dict[str, Future[AnalysisGenerationResult]] = {}
+
+_PERSIST_LOCK = threading.Lock()
+
+_SEMAPHORE_LOCK = threading.Lock()
+_SEMAPHORE_BY_CAP: dict[int, threading.Semaphore] = {}
+
+
+def _get_concurrency_semaphore(cap: int) -> threading.Semaphore:
+    bounded = max(1, cap)
+    with _SEMAPHORE_LOCK:
+        sem = _SEMAPHORE_BY_CAP.get(bounded)
+        if sem is None:
+            sem = threading.Semaphore(bounded)
+            _SEMAPHORE_BY_CAP[bounded] = sem
+        return sem
+
+
+def compute_sequence_context_hash(seq: SequenceContext | None) -> str:
+    if seq is None:
+        return "no_sequence_context"
+    payload = {
+        "id": seq.id,
+        "segmentation_hash": seq.segmentation_hash,
+        "prompt_version": seq.prompt_version,
+        "schema_version": seq.schema_version,
+        "summary": seq.summary,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def compute_core_cache_key(
+    *,
+    episode_id: str,
+    nlp_version: str,
+    assembly_version: str,
+    segmentation_hash: str | None,
+    sequence_context_hash: str,
+    utterance_id: str,
+    selection_type: str,
+    start_offset_utf16: int,
+    end_offset_utf16: int,
+    selected_text: str,
+    prompt_version: str,
+    schema_version: str,
+    provider: str,
+    actual_model: str,
+    tier: str,
+) -> str:
+    """Explicit level-independent core cache key (Clarification #2).
+
+    Includes `actual_model` (so fallback models cache accurately) and excludes `learner_level`.
+    """
+    payload = {
+        "episode_id": episode_id,
+        "nlp_version": nlp_version,
+        "assembly_version": assembly_version,
+        "segmentation_hash": segmentation_hash or "",
+        "sequence_context_hash": sequence_context_hash,
+        "utterance_id": utterance_id,
+        "selection_type": selection_type,
+        "start_offset_utf16": start_offset_utf16,
+        "end_offset_utf16": end_offset_utf16,
+        "selected_text": selected_text,
+        "prompt_version": prompt_version,
+        "schema_version": schema_version,
+        "provider": provider,
+        "actual_model": actual_model,
+        "tier": tier,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _candidate_models_for_lookup(provider: LLMProvider, settings: Settings) -> list[str]:
+    if provider.provider_name == "gemini":
+        primary = provider.model_name
+        fallbacks = settings.gemini_fallback_model_list
+        # Check primary first; if primary is in cooldown, also allow cached fallback hits.
+        if is_model_in_cooldown(primary) is not None:
+            return [primary, *fallbacks]
+        return [primary, *fallbacks]
+    return [provider.model_name]
+
+
+def _resolve_utterance_and_validate(
+    db: Session, request: AnalysisRequest
+) -> tuple[Utterance | None, int]:
+    resolved_utterance_id = request.utterance_id
+    utterance: Utterance | None = None
+
+    if resolved_utterance_id:
+        utterance = db.scalar(
+            select(Utterance)
+            .where(Utterance.id == resolved_utterance_id)
+            .options(selectinload(Utterance.tokens))
+            .execution_options(populate_existing=True)
+        )
+        if utterance is None:
+            raise AnalysisValidationError(f"Utterance '{resolved_utterance_id}' not found.")
+    elif request.cue_id:
+        cue = db.get(SubtitleCue, request.cue_id)
+        if cue is None or cue.utterance_id is None:
+            raise AnalysisValidationError(f"Cue '{request.cue_id}' not found or not assembled.")
+        utterance = db.scalar(
+            select(Utterance)
+            .where(Utterance.id == cue.utterance_id)
+            .options(selectinload(Utterance.tokens))
+            .execution_options(populate_existing=True)
+        )
+
+    end_offset = (
+        request.end_offset_utf16
+        if request.end_offset_utf16 is not None
+        else request.start_offset_utf16 + utf16_len(request.selected_text)
+    )
+
+    if utterance is not None:
+        if request.episode_id and utterance.episode_id != request.episode_id:
+            raise AnalysisValidationError("Utterance does not belong to the specified episode.")
+        try:
+            sliced = slice_utf16(utterance.text, request.start_offset_utf16, end_offset)
+        except ValueError as exc:
+            raise AnalysisValidationError(f"Invalid UTF-16 span: {exc}") from exc
+        if sliced != request.selected_text:
+            raise AnalysisValidationError(
+                f"Selected text mismatch: expected {sliced!r} at [{request.start_offset_utf16}, {end_offset}), "
+                f"got {request.selected_text!r}."
+            )
+
+    return utterance, end_offset
+
+
+def _overlapping_tokens(
+    tokens: list[TokenAnnotation], start_u16: int, end_u16: int
+) -> list[TokenAnnotation]:
+    return [
+        tok
+        for tok in tokens
+        if tok.utterance_end_utf16 > start_u16 and tok.utterance_start_utf16 < end_u16
+    ]
+
+
+def _build_response_from_core(
+    *,
+    record: ContextualAnalysis,
+    core_payload: AnalysisCorePayload,
+    overlay: LearnerOverlayOut,
+    matched_confusable_canonical: str | None,
+    cached: bool,
+) -> AnalysisResponse:
+    is_mock = record.provider == "mock"
+    disclaimer = (
+        "Mock analysis mode (LLM_PROVIDER=mock). "
+        "Set LLM_PROVIDER=gemini with GEMINI_API_KEY for live Gemini explanations."
+        if is_mock
+        else None
+    )
+    return AnalysisResponse(
+        id=record.id,
+        core_analysis_id=record.id,
+        episode_id=record.episode_id,
+        utterance_id=record.utterance_id,
+        provider=record.provider,
+        model=record.model,
+        tier="deep" if record.tier == "deep" else "quick",
+        cached=cached,
+        is_mock=is_mock,
+        selection=SelectionInfo(
+            text=record.selected_text,
+            lemma=core_payload.lemma,
+            reading=core_payload.reading,
+            selection_type=(
+                record.selection_type
+                if record.selection_type in {"word", "phrase", "grammar", "utterance"}
+                else "utterance"
+            ),
+            utterance_id=record.utterance_id,
+            span_utf16=SpanUtf16(
+                start=record.start_offset_utf16,
+                end=record.end_offset_utf16,
+            ),
+        ),
+        contextual_meaning=core_payload.contextual_meaning,
+        literal_meaning=core_payload.literal_meaning,
+        natural_translation=core_payload.natural_translation,
+        why_this_expression=core_payload.why_this_expression,
+        why_not_alternatives=list(core_payload.why_not_alternatives),
+        alternative_note=core_payload.alternative_note,
+        matched_confusable_canonical=matched_confusable_canonical,
+        nuance=core_payload.nuance,
+        grammar=list(core_payload.grammar),
+        examples=list(core_payload.examples),
+        other_important_uses=list(core_payload.other_important_uses),
+        related_expressions=list(core_payload.related_expressions),
+        learner_notes=list(overlay.learner_notes),
+        overlay=overlay,
+        disclaimer=disclaimer,
+    )
+
+
+def _extract_core_payload_from_record(record: ContextualAnalysis) -> tuple[AnalysisCorePayload, str | None]:
+    raw_json = record.result_json or {}
+    # Support both new M4 core schema stored in result_json and legacy M1 smoke schema
+    if "core" in raw_json and isinstance(raw_json["core"], dict):
+        core_payload = AnalysisCorePayload.model_validate(raw_json["core"])
+        return core_payload, raw_json.get("matched_confusable_canonical")
+
+    legacy = AnalysisResponse.model_validate(raw_json)
+    core_payload = AnalysisCorePayload(
+        lemma=legacy.selection.lemma,
+        reading=legacy.selection.reading,
+        contextual_meaning=legacy.contextual_meaning,
+        literal_meaning=legacy.literal_meaning,
+        natural_translation=legacy.natural_translation,
+        why_this_expression=legacy.why_this_expression,
+        why_not_alternatives=legacy.why_not_alternatives,
+        alternative_note=legacy.alternative_note,
+        nuance=legacy.nuance,
+        grammar=legacy.grammar,
+        examples=legacy.examples,
+        other_important_uses=legacy.other_important_uses,
+        related_expressions=legacy.related_expressions,
+    )
+    return core_payload, legacy.matched_confusable_canonical
+
+
+def _coalesced_generate(
+    coalesce_key: str,
+    provider: LLMProvider,
+    prompt_ctx,
+    max_concurrency: int,
+) -> AnalysisGenerationResult:
+    is_leader = False
+    with _COALESCE_LOCK:
+        fut = _INFLIGHT_FUTURES.get(coalesce_key)
+        if fut is None:
+            fut = Future()
+            _INFLIGHT_FUTURES[coalesce_key] = fut
+            is_leader = True
+
+    if not is_leader:
+        return fut.result()
+
+    sem = _get_concurrency_semaphore(max_concurrency)
+    try:
+        with sem:
+            result = provider.generate_contextual_analysis(prompt_ctx)
+        fut.set_result(result)
+        return result
+    except BaseException as exc:
+        fut.set_exception(exc)
+        raise
+    finally:
+        with _COALESCE_LOCK:
+            if _INFLIGHT_FUTURES.get(coalesce_key) is fut:
+                _INFLIGHT_FUTURES.pop(coalesce_key, None)
+
+
+def run_analysis(
+    db: Session,
+    request: AnalysisRequest,
+    settings: Settings,
+    provider: LLMProvider | None = None,
+) -> AnalysisResponse:
+    llm = provider or get_llm_provider(settings)
+    utterance, end_offset = _resolve_utterance_and_validate(db, request)
+
+    if utterance is None:
+        # Standalone M0 smoke invocation without episode/utterance DB backing
+        analysis_id = str(uuid.uuid4())
+        if llm.provider_name == "mock":
+            return llm.analyze_smoke(analysis_id, request, utterance_text=None)
+        ctx = build_analysis_prompt_context(
+            tier=request.tier,
+            selection_type=request.selection_type,
+            selected_text=request.selected_text,
+            lemma=request.selected_text,
+            reading=None,
+            utterance_id=None,
+            utterance_text=request.selected_text,
+            neighbour_utterances=[],
+            sequence_summary=None,
+            sequence_topic=None,
+            sequence_register=None,
+            dictionary_senses=[],
+            confusable=None,
+            max_prompt_tokens=settings.analysis_max_prompt_tokens,
+            learner_level_hint=request.learner_level,
+        )
+        gen = llm.generate_contextual_analysis(ctx)
+        overlay = LearnerOverlayOut(
+            learner_level=request.learner_level,
+            known_vocab_hash="standalone",
+            learner_notes=[gen.payload.alternative_note or "Standalone analysis."],
+            overlay_cached=False,
+        )
+        return AnalysisResponse(
+            id=analysis_id,
+            core_analysis_id=analysis_id,
+            episode_id=None,
+            utterance_id=None,
+            provider=llm.provider_name,
+            model=gen.actual_model,
+            tier=request.tier,
+            cached=False,
+            is_mock=False,
+            selection=SelectionInfo(
+                text=request.selected_text,
+                lemma=gen.payload.lemma,
+                reading=gen.payload.reading,
+                selection_type=request.selection_type,
+                utterance_id=None,
+                span_utf16=SpanUtf16(start=request.start_offset_utf16, end=end_offset),
+            ),
+            contextual_meaning=gen.payload.contextual_meaning,
+            literal_meaning=gen.payload.literal_meaning,
+            natural_translation=gen.payload.natural_translation,
+            why_this_expression=gen.payload.why_this_expression,
+            why_not_alternatives=list(gen.payload.why_not_alternatives),
+            alternative_note=gen.payload.alternative_note,
+            matched_confusable_canonical=None,
+            nuance=gen.payload.nuance,
+            grammar=list(gen.payload.grammar),
+            examples=list(gen.payload.examples),
+            other_important_uses=list(gen.payload.other_important_uses),
+            related_expressions=list(gen.payload.related_expressions),
+            learner_notes=list(overlay.learner_notes),
+            overlay=overlay,
+            disclaimer=None,
+        )
+
+    episode = db.get(Episode, utterance.episode_id)
+    if episode is None:
+        raise AnalysisValidationError(f"Episode '{utterance.episode_id}' not found.")
+
+    seq_ctx: SequenceContext | None = (
+        db.get(SequenceContext, utterance.sequence_id) if utterance.sequence_id else None
+    )
+    seq_ctx_hash = compute_sequence_context_hash(seq_ctx)
+
+    # Check level-independent core cache across primary and fallback models
+    candidate_models = _candidate_models_for_lookup(llm, settings)
+    for model_name in candidate_models:
+        candidate_key = compute_core_cache_key(
+            episode_id=episode.id,
+            nlp_version=episode.nlp_version,
+            assembly_version=episode.assembly_version,
+            segmentation_hash=episode.segmentation_hash,
+            sequence_context_hash=seq_ctx_hash,
+            utterance_id=utterance.id,
+            selection_type=request.selection_type,
+            start_offset_utf16=request.start_offset_utf16,
+            end_offset_utf16=end_offset,
+            selected_text=request.selected_text,
+            prompt_version=settings.analysis_prompt_version,
+            schema_version=settings.analysis_schema_version,
+            provider=llm.provider_name,
+            actual_model=model_name,
+            tier=request.tier,
+        )
+        existing = db.scalar(
+            select(ContextualAnalysis).where(
+                ContextualAnalysis.episode_id == episode.id,
+                ContextualAnalysis.utterance_id == utterance.id,
+                ContextualAnalysis.selection_type == request.selection_type,
+                ContextualAnalysis.start_offset_utf16 == request.start_offset_utf16,
+                ContextualAnalysis.end_offset_utf16 == end_offset,
+                ContextualAnalysis.context_hash == candidate_key,
+                ContextualAnalysis.provider == llm.provider_name,
+                ContextualAnalysis.model == model_name,
+                ContextualAnalysis.tier == request.tier,
+            )
+        )
+        if existing is not None:
+            core_payload, matched_canonical = _extract_core_payload_from_record(existing)
+            overlay = get_or_compute_learner_overlay(
+                db=db,
+                core_analysis_id=existing.id,
+                core_payload=core_payload,
+                utterance_tokens=list(utterance.tokens),
+                learner_level=request.learner_level,
+                settings=settings,
+                matched_confusable_canonical=matched_canonical,
+            )
+            return _build_response_from_core(
+                record=existing,
+                core_payload=core_payload,
+                overlay=overlay,
+                matched_confusable_canonical=matched_canonical,
+                cached=True,
+            )
+
+    # Cache miss -> assemble bounded context and run coalesced LLM call
+    utterance_tokens = sorted(utterance.tokens, key=lambda t: (t.utterance_start_utf16, t.token_order))
+    span_tokens = _overlapping_tokens(utterance_tokens, request.start_offset_utf16, end_offset)
+    primary_tok = span_tokens[0] if span_tokens else None
+    resolved_lemma = (
+        primary_tok.lemma
+        if (request.selection_type == "word" and primary_tok is not None)
+        else request.selected_text
+    )
+    resolved_reading = (
+        primary_tok.reading
+        if (request.selection_type == "word" and primary_tok is not None)
+        else None
+    )
+
+    # Neighbouring utterances (up to 2: prev + next)
+    neighbours: list[tuple[str, str]] = []
+    prev_utt = db.scalar(
+        select(Utterance)
+        .where(
+            Utterance.episode_id == episode.id,
+            Utterance.utterance_order == utterance.utterance_order - 1,
+        )
+        .limit(1)
+    )
+    if prev_utt is not None:
+        neighbours.append((prev_utt.id, prev_utt.text))
+    next_utt = db.scalar(
+        select(Utterance)
+        .where(
+            Utterance.episode_id == episode.id,
+            Utterance.utterance_order == utterance.utterance_order + 1,
+        )
+        .limit(1)
+    )
+    if next_utt is not None:
+        neighbours.append((next_utt.id, next_utt.text))
+
+    # Top 3 JMdict senses
+    dict_svc = get_dictionary_service(settings.resolved_jmdict_path())
+    dict_res = dict_svc.lookup(query=resolved_lemma, reading=resolved_reading, limit=2)
+    dictionary_senses: list[str] = []
+    for entry in dict_res.entries:
+        for sense in entry.senses:
+            if len(dictionary_senses) >= 3:
+                break
+            dictionary_senses.append("; ".join(sense.glosses))
+        if len(dictionary_senses) >= 3:
+            break
+
+    # Curated confusable match
+    confusables_svc = get_confusables_service(db)
+    matched_confusable: ConfusableMatch | None = confusables_svc.match_selection(
+        selected_text=request.selected_text,
+        token_lemmas=[t.lemma for t in span_tokens],
+        selection_type=request.selection_type,
+    )
+
+    _, known_lemmas = compute_known_vocab_hash(db)
+
+    try:
+        prompt_ctx = build_analysis_prompt_context(
+            tier=request.tier,
+            selection_type=request.selection_type,
+            selected_text=request.selected_text,
+            lemma=resolved_lemma,
+            reading=resolved_reading,
+            utterance_id=utterance.id,
+            utterance_text=utterance.text,
+            neighbour_utterances=neighbours,
+            sequence_summary=seq_ctx.summary if seq_ctx else None,
+            sequence_topic=seq_ctx.topic if seq_ctx else None,
+            sequence_register=seq_ctx.register if seq_ctx else None,
+            dictionary_senses=dictionary_senses,
+            confusable=matched_confusable,
+            max_prompt_tokens=settings.analysis_max_prompt_tokens,
+            learner_level_hint=None,  # keep core prompt level-independent
+            known_vocab_count=len(known_lemmas),
+        )
+    except AnalysisBudgetExceededError as exc:
+        raise LLMAnalysisError(str(exc)) from exc
+
+    coalesce_key = compute_core_cache_key(
+        episode_id=episode.id,
+        nlp_version=episode.nlp_version,
+        assembly_version=episode.assembly_version,
+        segmentation_hash=episode.segmentation_hash,
+        sequence_context_hash=seq_ctx_hash,
+        utterance_id=utterance.id,
+        selection_type=request.selection_type,
+        start_offset_utf16=request.start_offset_utf16,
+        end_offset_utf16=end_offset,
+        selected_text=request.selected_text,
+        prompt_version=settings.analysis_prompt_version,
+        schema_version=settings.analysis_schema_version,
+        provider=llm.provider_name,
+        actual_model=llm.model_name,
+        tier=request.tier,
+    )
+
+    gen = _coalesced_generate(
+        coalesce_key=coalesce_key,
+        provider=llm,
+        prompt_ctx=prompt_ctx,
+        max_concurrency=settings.analysis_max_concurrency,
+    )
+
+    actual_key = compute_core_cache_key(
+        episode_id=episode.id,
+        nlp_version=episode.nlp_version,
+        assembly_version=episode.assembly_version,
+        segmentation_hash=episode.segmentation_hash,
+        sequence_context_hash=seq_ctx_hash,
+        utterance_id=utterance.id,
+        selection_type=request.selection_type,
+        start_offset_utf16=request.start_offset_utf16,
+        end_offset_utf16=end_offset,
+        selected_text=request.selected_text,
+        prompt_version=settings.analysis_prompt_version,
+        schema_version=settings.analysis_schema_version,
+        provider=llm.provider_name,
+        actual_model=gen.actual_model,
+        tier=request.tier,
+    )
+
+    # Check if a concurrent worker already stored this exact actual_model key (synchronized per-process)
+    matched_canonical = matched_confusable.canonical_form if matched_confusable else None
+    with _PERSIST_LOCK:
+        existing_after = db.scalar(
+            select(ContextualAnalysis).where(
+                ContextualAnalysis.episode_id == episode.id,
+                ContextualAnalysis.utterance_id == utterance.id,
+                ContextualAnalysis.context_hash == actual_key,
+                ContextualAnalysis.provider == llm.provider_name,
+                ContextualAnalysis.model == gen.actual_model,
+                ContextualAnalysis.tier == request.tier,
+            )
+        )
+
+        if existing_after is not None:
+            record = existing_after
+            core_payload, matched_canonical = _extract_core_payload_from_record(record)
+            was_cached = True
+        else:
+            analysis_id = str(uuid.uuid4())
+            record = ContextualAnalysis(
+                id=analysis_id,
+                episode_id=episode.id,
+                utterance_id=utterance.id,
+                selection_type=request.selection_type,
+                selected_text=request.selected_text,
+                start_offset_utf16=request.start_offset_utf16,
+                end_offset_utf16=end_offset,
+                context_hash=actual_key,
+                provider=llm.provider_name,
+                model=gen.actual_model,
+                prompt_version=settings.analysis_prompt_version,
+                schema_version=settings.analysis_schema_version,
+                tier=request.tier,
+                result_json={
+                    "core": gen.payload.model_dump(by_alias=True),
+                    "matched_confusable_canonical": matched_canonical,
+                },
+                status="ready",
+            )
+            db.add(record)
+            db.commit()
+            db.refresh(record)
+            core_payload = gen.payload
+            was_cached = False
+
+    overlay = get_or_compute_learner_overlay(
+        db=db,
+        core_analysis_id=record.id,
+        core_payload=core_payload,
+        utterance_tokens=utterance_tokens,
+        learner_level=request.learner_level,
+        settings=settings,
+        matched_confusable_canonical=matched_canonical,
+    )
+
+    return _build_response_from_core(
+        record=record,
+        core_payload=core_payload,
+        overlay=overlay,
+        matched_confusable_canonical=matched_canonical,
+        cached=was_cached,
+    )
+
+
+def get_analysis_by_id(
+    db: Session,
+    analysis_id: str,
+    settings: Settings,
+    learner_level: Literal["N5", "N4", "N3", "N2", "N1"] = "N3",
+) -> AnalysisResponse:
+    record = db.get(ContextualAnalysis, analysis_id)
+    if record is None:
+        raise AnalysisNotFoundError(f"Analysis '{analysis_id}' not found.")
+
+    utterance = db.scalar(
+        select(Utterance)
+        .where(Utterance.id == record.utterance_id)
+        .options(selectinload(Utterance.tokens))
+        .execution_options(populate_existing=True)
+    )
+    tokens = list(utterance.tokens) if utterance is not None else []
+    core_payload, matched_canonical = _extract_core_payload_from_record(record)
+    overlay = get_or_compute_learner_overlay(
+        db=db,
+        core_analysis_id=record.id,
+        core_payload=core_payload,
+        utterance_tokens=tokens,
+        learner_level=learner_level,
+        settings=settings,
+        matched_confusable_canonical=matched_canonical,
+    )
+    return _build_response_from_core(
+        record=record,
+        core_payload=core_payload,
+        overlay=overlay,
+        matched_confusable_canonical=matched_canonical,
+        cached=True,
+    )
+
+
+def promote_to_deep(
+    db: Session,
+    analysis_id: str,
+    settings: Settings,
+    learner_level: Literal["N5", "N4", "N3", "N2", "N1"] = "N3",
+    provider: LLMProvider | None = None,
+) -> AnalysisResponse:
+    record = db.get(ContextualAnalysis, analysis_id)
+    if record is None:
+        raise AnalysisNotFoundError(f"Analysis '{analysis_id}' not found.")
+
+    req = AnalysisRequest(
+        episode_id=record.episode_id,
+        utterance_id=record.utterance_id,
+        selection_type=(
+            record.selection_type
+            if record.selection_type in {"word", "phrase", "grammar", "utterance"}
+            else "utterance"
+        ),
+        selected_text=record.selected_text,
+        start_offset_utf16=record.start_offset_utf16,
+        end_offset_utf16=record.end_offset_utf16,
+        learner_level=learner_level,
+        tier="deep",
+    )
+    return run_analysis(db=db, request=req, settings=settings, provider=provider)

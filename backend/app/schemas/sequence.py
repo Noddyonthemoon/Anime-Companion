@@ -127,6 +127,7 @@ class EpisodeContextsResponse(BaseModel):
     segmentation_version: str
     segmentation_hash: str | None = None
     sequence_count: int
+    error_message: str | None = None
     sequences: list[SequenceContextOut]
 
 

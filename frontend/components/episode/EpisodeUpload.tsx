@@ -242,7 +242,7 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
               onChange={(e) => setSkipSequenceContext(e.target.checked)}
               className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
             />
-            <span>Skip sequence context (save tokens; reading &amp; NLP still work)</span>
+            <span>Skip sequence context (mark skipped; reading &amp; NLP work immediately)</span>
           </label>
 
           <button

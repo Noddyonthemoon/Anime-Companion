@@ -24,6 +24,6 @@ def health_check(
         status="ok" if db_ok else "degraded",
         app_env=settings.app_env,
         llm_provider=settings.llm_provider,
-        llm_model=settings.llm_model,
+        llm_model=settings.resolved_active_model_name(),
         database_ok=db_ok,
     )

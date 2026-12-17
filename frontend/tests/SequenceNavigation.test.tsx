@@ -162,3 +162,27 @@ test("test_pending_or_skipped_sequence_shows_generate_button", () => {
   expect(html).toContain("おはよう。");
   expect(html).toContain("今日は寒いですね。");
 });
+
+test("test_failed_sequence_shows_recoverable_error_and_retry_keeps_reading_usable", () => {
+  const html = renderToStaticMarkup(
+    <SubtitleReader
+      episodeId="ep-1"
+      episodeTitle="Failed Segmentation Episode"
+      utterances={UTTERANCES}
+      sequences={[]}
+      sequenceStatus="failed"
+      sequenceError="Gemini API temporarily unavailable or timed out (HTTP 504)."
+      isLoading={false}
+      error={null}
+      selectedSelection={null}
+      settings={DEFAULT_USER_SETTINGS}
+      onGenerateSequenceContext={() => {}}
+      onSelect={() => {}}
+    />
+  );
+
+  expect(html).toContain("Retry sequence context");
+  expect(html).toContain("HTTP 504");
+  expect(html).toContain("おはよう。");
+  expect(html).toContain("今日は寒いですね。");
+});

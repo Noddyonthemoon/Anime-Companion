@@ -44,6 +44,7 @@ def get_engine() -> Engine:
 def init_db(engine: Engine | None = None) -> None:
     # Ensure models are imported before metadata creation
     import app.models.episode  # noqa: F401
+    from app.services.confusables.service import seed_confusables
 
     _ensure_storage_dirs()
     target = engine or _engine
@@ -76,6 +77,9 @@ def init_db(engine: Engine | None = None) -> None:
                     conn.exec_driver_sql(
                         "ALTER TABLE episodes ADD COLUMN sequence_status VARCHAR(32) NOT NULL DEFAULT 'pending'"
                     )
+
+    with Session(target) as seed_session:
+        seed_confusables(seed_session)
 
 
 def get_db() -> Generator[Session, None, None]:

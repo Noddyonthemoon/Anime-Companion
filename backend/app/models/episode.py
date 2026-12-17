@@ -233,6 +233,56 @@ class ContextualAnalysis(Base):
 
     episode: Mapped["Episode"] = relationship(back_populates="analyses")
     utterance: Mapped["Utterance"] = relationship(back_populates="analyses")
+    overlays: Mapped[list["LearnerOverlay"]] = relationship(
+        back_populates="core_analysis", cascade="all, delete-orphan"
+    )
+
+
+class LearnerOverlay(Base):
+    """Level-dependent learner overlay cached separately from core analysis (architecture §10)."""
+
+    __tablename__ = "learner_overlays"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    core_analysis_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("contextual_analyses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    learner_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    learner_level: Mapped[str] = mapped_column(String(8), nullable=False)
+    known_vocab_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    overlay_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    core_analysis: Mapped["ContextualAnalysis"] = relationship(back_populates="overlays")
+
+
+class KnownVocabulary(Base):
+    """Learner known-vocabulary table used for overlay suppression and known_vocab_hash."""
+
+    __tablename__ = "known_vocabulary"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    learner_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default", index=True)
+    lemma: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    sense_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
+
+
+class ConfusableEntry(Base):
+    """Curated confusable construction entry gating why_not_alternatives (architecture §8.3, §10)."""
+
+    __tablename__ = "confusable_entries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    canonical_form: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    aliases: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    confusable_with: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    notes: Mapped[str] = mapped_column(Text, nullable=False)
+    level_estimate: Mapped[str] = mapped_column(String(16), nullable=False, default="N3")
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
+    curated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="seed_v1")
+    curated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class UserSettings(Base):

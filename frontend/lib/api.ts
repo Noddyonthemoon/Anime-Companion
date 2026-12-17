@@ -51,14 +51,32 @@ async function parseResponse<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+async function requestJson<T>(input: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(input, init);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
+    const rawMsg = err instanceof Error ? err.message : "";
+    const friendly =
+      rawMsg === "Load failed" || rawMsg === "Failed to fetch"
+        ? "Could not reach backend API (connection interrupted or server offline)."
+        : rawMsg || "Network error while contacting backend API.";
+    throw new ApiError(friendly, 0, null);
+  }
+  return parseResponse<T>(res);
+}
+
 export async function fetchHealth(): Promise<HealthResponse> {
-  const res = await fetch(`${API_BASE}/api/health`, { cache: "no-store" });
-  return parseResponse<HealthResponse>(res);
+  return requestJson<HealthResponse>(`${API_BASE}/api/health`, { cache: "no-store" });
 }
 
 export async function listEpisodes(): Promise<Episode[]> {
-  const res = await fetch(`${API_BASE}/api/episodes`, { cache: "no-store" });
-  const data = await parseResponse<{ episodes: Episode[] }>(res);
+  const data = await requestJson<{ episodes: Episode[] }>(`${API_BASE}/api/episodes`, {
+    cache: "no-store",
+  });
   return data.episodes;
 }
 
@@ -71,11 +89,10 @@ export async function previewUpload(
   if (encoding) {
     form.append("encoding", encoding);
   }
-  const res = await fetch(`${API_BASE}/api/episodes/preview`, {
+  return requestJson<EncodingPreviewResponse>(`${API_BASE}/api/episodes/preview`, {
     method: "POST",
     body: form,
   });
-  return parseResponse<EncodingPreviewResponse>(res);
 }
 
 export async function uploadEpisode(params: {
@@ -105,11 +122,10 @@ export async function uploadEpisode(params: {
   if (params.skipSequenceContext !== undefined) {
     form.append("skip_sequence_context", String(params.skipSequenceContext));
   }
-  const res = await fetch(`${API_BASE}/api/episodes`, {
+  return requestJson<Episode>(`${API_BASE}/api/episodes`, {
     method: "POST",
     body: form,
   });
-  return parseResponse<Episode>(res);
 }
 
 export async function updateEpisodeMetadata(
@@ -141,12 +157,46 @@ export async function fetchEpisodeUtterances(
   return parseResponse<EpisodeUtterancesResponse>(res);
 }
 
-export async function requestAnalysis(payload: AnalysisRequest): Promise<AnalysisResponse> {
+export async function requestAnalysis(
+  payload: AnalysisRequest,
+  signal?: AbortSignal
+): Promise<AnalysisResponse> {
   const res = await fetch(`${API_BASE}/api/analysis`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal,
   });
+  return parseResponse<AnalysisResponse>(res);
+}
+
+export async function fetchAnalysis(
+  analysisId: string,
+  learnerLevel: string,
+  signal?: AbortSignal
+): Promise<AnalysisResponse> {
+  const params = new URLSearchParams({ learner_level: learnerLevel });
+  const res = await fetch(
+    `${API_BASE}/api/analysis/${encodeURIComponent(analysisId)}?${params.toString()}`,
+    { cache: "no-store", signal }
+  );
+  return parseResponse<AnalysisResponse>(res);
+}
+
+export async function requestDeepAnalysis(
+  analysisId: string,
+  learnerLevel: string,
+  signal?: AbortSignal
+): Promise<AnalysisResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/analysis/${encodeURIComponent(analysisId)}/deep`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ learner_level: learnerLevel }),
+      signal,
+    }
+  );
   return parseResponse<AnalysisResponse>(res);
 }
 
@@ -193,7 +243,7 @@ export async function triggerEpisodeSegmentation(
   episodeId: string,
   options?: { skipSequenceContext?: boolean; force?: boolean }
 ): Promise<EpisodeContextsResponse> {
-  const res = await fetch(
+  return requestJson<EpisodeContextsResponse>(
     `${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}/segment`,
     {
       method: "POST",
@@ -204,14 +254,13 @@ export async function triggerEpisodeSegmentation(
       }),
     }
   );
-  return parseResponse<EpisodeContextsResponse>(res);
 }
 
 export async function adjustSequenceBoundary(
   episodeId: string,
   payload: SequenceBoundaryAdjustRequest
 ): Promise<EpisodeContextsResponse> {
-  const res = await fetch(
+  return requestJson<EpisodeContextsResponse>(
     `${API_BASE}/api/episodes/${encodeURIComponent(episodeId)}/sequences/adjust`,
     {
       method: "POST",
@@ -219,5 +268,4 @@ export async function adjustSequenceBoundary(
       body: JSON.stringify(payload),
     }
   );
-  return parseResponse<EpisodeContextsResponse>(res);
 }

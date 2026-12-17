@@ -5,11 +5,12 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=str(PROJECT_ROOT / ".env"),
+        env_file=(str(PROJECT_ROOT / ".env"), str(BACKEND_ROOT / ".env")),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -35,6 +36,8 @@ class Settings(BaseSettings):
     sequence_prompt_version: str = "seq_prompt_v1"
     sequence_schema_version: str = "seq_schema_v1"
     sequence_batch_size: int = 8
+    gemini_sequence_batch_size: int = 4
+    sequence_max_batch_prompt_tokens: int = 1600
     sequence_max_gap_ms: int = 4000
     sequence_max_utterances: int = 12
 
@@ -42,11 +45,49 @@ class Settings(BaseSettings):
     llm_model: str = "mock-companion-v1"
     llm_api_key: SecretStr | None = None
 
+    gemini_api_key: SecretStr | None = None
+    google_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-3.8-flash"
+    gemini_fallback_models: str = ""
+    gemini_timeout_ms: int = 30000
+    gemini_rpm_cooldown_seconds: int = 60
+
+    analysis_max_concurrency: int = 2
+    analysis_max_prompt_tokens: int = 2400
+    analysis_prompt_version: str = "analysis_prompt_v1"
+    analysis_schema_version: str = "analysis_schema_v1"
+
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def gemini_fallback_model_list(self) -> list[str]:
+        return [
+            m.strip()
+            for m in self.gemini_fallback_models.split(",")
+            if m.strip() and m.strip() != self.gemini_model.strip()
+        ]
+
+    def resolved_gemini_api_key(self) -> str | None:
+        for secret in (self.gemini_api_key, self.google_api_key, self.llm_api_key):
+            if secret is not None:
+                val = secret.get_secret_value().strip()
+                if val:
+                    return val
+        return None
+
+    def resolved_active_model_name(self) -> str:
+        if self.llm_provider.strip().lower() == "gemini":
+            return self.gemini_model.strip() or "gemini-3.8-flash"
+        return self.llm_model
+
+    def resolved_sequence_batch_size(self) -> int:
+        if self.llm_provider.strip().lower() == "gemini":
+            return max(1, min(4, self.gemini_sequence_batch_size))
+        return max(1, min(10, self.sequence_batch_size))
 
     def resolved_data_dir(self) -> Path:
         return self.data_dir if self.data_dir.is_absolute() else (PROJECT_ROOT / self.data_dir).resolve()

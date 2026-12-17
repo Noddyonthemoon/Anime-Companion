@@ -8,6 +8,7 @@ import { SubtitleReader } from "../components/subtitles/SubtitleReader";
 import {
   adjustSequenceBoundary,
   deleteEpisode,
+  fetchAnalysis,
   fetchEpisodeContexts,
   fetchEpisodeUtterances,
   fetchHealth,
@@ -15,6 +16,7 @@ import {
   listEpisodes,
   lookupDictionary,
   requestAnalysis,
+  requestDeepAnalysis,
   triggerEpisodeSegmentation,
   updateEpisodeMetadata,
   updateSettings,
@@ -46,6 +48,7 @@ export default function CompanionPage() {
   const [utterances, setUtterances] = useState<Utterance[]>([]);
   const [sequences, setSequences] = useState<SequenceContext[]>([]);
   const [sequenceStatus, setSequenceStatus] = useState<string>("pending");
+  const [sequenceError, setSequenceError] = useState<string | null>(null);
   const [activeSequenceIndex, setActiveSequenceIndex] = useState<number>(0);
   const [sequenceBusy, setSequenceBusy] = useState<boolean>(false);
   const [loadingUtterances, setLoadingUtterances] = useState(false);
@@ -62,6 +65,7 @@ export default function CompanionPage() {
   const [dictionaryError, setDictionaryError] = useState<string | null>(null);
 
   const activeAnalysisReqId = useRef(0);
+  const activeAnalysisAbort = useRef<AbortController | null>(null);
   const activeDictReqId = useRef(0);
 
   const loadEpisodes = useCallback(async () => {
@@ -106,16 +110,20 @@ export default function CompanionPage() {
       setUtterances([]);
       setSequences([]);
       setSequenceStatus("pending");
+      setSequenceError(null);
       setActiveSequenceIndex(0);
       return;
     }
     let cancelled = false;
     setLoadingUtterances(true);
     setReaderError(null);
+    setSequenceError(null);
     setSelection(null);
     setAnalysis(null);
+    setAnalysisError(null);
     setDictionaryResult(null);
     setActiveSequenceIndex(0);
+    activeAnalysisAbort.current?.abort();
 
     loadEpisodeData(selectedEpisodeId)
       .then(({ uttRes, ctxRes }) => {
@@ -123,6 +131,7 @@ export default function CompanionPage() {
           setUtterances(uttRes.utterances);
           setSequences(ctxRes.sequences);
           setSequenceStatus(ctxRes.sequence_status);
+          setSequenceError(ctxRes.error_message ?? null);
         }
       })
       .catch((err) => {
@@ -141,18 +150,57 @@ export default function CompanionPage() {
     };
   }, [selectedEpisodeId, loadEpisodeData]);
 
-  const handleUpdateSettings = useCallback(async (patch: UserSettingsUpdate) => {
-    setUserSettings((prev) => ({ ...prev, ...patch }));
-    try {
-      const saved = await updateSettings(patch);
-      setUserSettings(saved);
-    } catch {
-      // Keep optimistic UI state; reading view remains usable
-    }
-  }, []);
+  const refreshOverlayForLevel = useCallback(
+    async (coreAnalysisId: string, nextLevel: LearnerLevel) => {
+      activeAnalysisAbort.current?.abort();
+      const controller = new AbortController();
+      activeAnalysisAbort.current = controller;
+      const reqId = ++activeAnalysisReqId.current;
+      try {
+        const updated = await fetchAnalysis(coreAnalysisId, nextLevel, controller.signal);
+        if (reqId === activeAnalysisReqId.current) {
+          setAnalysis(updated);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        // Keep existing core analysis visible even if overlay fetch fails
+      }
+    },
+    []
+  );
+
+  const handleUpdateSettings = useCallback(
+    async (patch: UserSettingsUpdate) => {
+      const prevLevel = userSettings.jlpt_level;
+      setUserSettings((prev) => ({ ...prev, ...patch }));
+
+      // Recompute overlay ONLY when JLPT level changes; presentation toggles make zero analysis calls.
+      if (
+        patch.jlpt_level &&
+        patch.jlpt_level !== prevLevel &&
+        analysis?.core_analysis_id
+      ) {
+        refreshOverlayForLevel(analysis.core_analysis_id, patch.jlpt_level);
+      }
+
+      try {
+        const saved = await updateSettings(patch);
+        setUserSettings(saved);
+      } catch {
+        // Keep optimistic UI state; reading view remains usable
+      }
+    },
+    [userSettings.jlpt_level, analysis?.core_analysis_id, refreshOverlayForLevel]
+  );
 
   const runAnalysisFor = useCallback(
-    async (target: SelectionTarget | null) => {
+    async (target: SelectionTarget | null, tier: "quick" | "deep" = "quick") => {
+      activeAnalysisAbort.current?.abort();
+      const controller = new AbortController();
+      activeAnalysisAbort.current = controller;
+
       const reqId = ++activeAnalysisReqId.current;
       setAnalysisLoading(true);
       setAnalysisError(null);
@@ -168,7 +216,7 @@ export default function CompanionPage() {
                 start_offset_utf16: target.startOffsetUtf16,
                 end_offset_utf16: target.endOffsetUtf16,
                 learner_level: userSettings.jlpt_level,
-                tier: "quick",
+                tier,
               }
             : {
                 selection_type: "utterance",
@@ -176,13 +224,17 @@ export default function CompanionPage() {
                 start_offset_utf16: 0,
                 end_offset_utf16: 4,
                 learner_level: userSettings.jlpt_level,
-                tier: "quick",
-              }
+                tier,
+              },
+          controller.signal
         );
         if (reqId === activeAnalysisReqId.current) {
           setAnalysis(res);
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
         if (reqId === activeAnalysisReqId.current) {
           setAnalysisError(err instanceof Error ? err.message : "Analysis request failed.");
         }
@@ -194,6 +246,43 @@ export default function CompanionPage() {
     },
     [userSettings.jlpt_level]
   );
+
+  const handleGoDeeper = useCallback(async () => {
+    const coreId = analysis?.core_analysis_id || analysis?.id;
+    if (!coreId) {
+      await runAnalysisFor(selection, "deep");
+      return;
+    }
+
+    activeAnalysisAbort.current?.abort();
+    const controller = new AbortController();
+    activeAnalysisAbort.current = controller;
+    const reqId = ++activeAnalysisReqId.current;
+    setAnalysisLoading(true);
+    setAnalysisError(null);
+
+    try {
+      const deepRes = await requestDeepAnalysis(
+        coreId,
+        userSettings.jlpt_level,
+        controller.signal
+      );
+      if (reqId === activeAnalysisReqId.current) {
+        setAnalysis(deepRes);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (reqId === activeAnalysisReqId.current) {
+        setAnalysisError(err instanceof Error ? err.message : "Deep analysis request failed.");
+      }
+    } finally {
+      if (reqId === activeAnalysisReqId.current) {
+        setAnalysisLoading(false);
+      }
+    }
+  }, [analysis, selection, userSettings.jlpt_level, runAnalysisFor]);
 
   const runDictionaryLookupFor = useCallback(async (target: SelectionTarget) => {
     if (target.selectionType !== "word") {
@@ -236,7 +325,7 @@ export default function CompanionPage() {
       }
     }
     runDictionaryLookupFor(target);
-    runAnalysisFor(target);
+    runAnalysisFor(target, "quick");
   }
 
   function handleSelectSequence(index: number) {
@@ -267,17 +356,19 @@ export default function CompanionPage() {
       return;
     }
     setSequenceBusy(true);
-    setReaderError(null);
+    setSequenceError(null);
     try {
       const ctxRes = await triggerEpisodeSegmentation(selectedEpisodeId, options);
       const uttRes = await fetchEpisodeUtterances(selectedEpisodeId);
       setSequences(ctxRes.sequences);
       setSequenceStatus(ctxRes.sequence_status);
+      setSequenceError(ctxRes.error_message ?? null);
       setUtterances(uttRes.utterances);
       setActiveSequenceIndex(0);
       loadEpisodes();
     } catch (err) {
-      setReaderError(
+      setSequenceStatus("failed");
+      setSequenceError(
         err instanceof Error ? err.message : "Failed to generate sequence context."
       );
     } finally {
@@ -290,19 +381,20 @@ export default function CompanionPage() {
       return;
     }
     setSequenceBusy(true);
-    setReaderError(null);
+    setSequenceError(null);
     try {
       const ctxRes = await adjustSequenceBoundary(selectedEpisodeId, payload);
       const uttRes = await fetchEpisodeUtterances(selectedEpisodeId);
       setSequences(ctxRes.sequences);
       setSequenceStatus(ctxRes.sequence_status);
+      setSequenceError(ctxRes.error_message ?? null);
       setUtterances(uttRes.utterances);
       setActiveSequenceIndex((prev) =>
         Math.max(0, Math.min(ctxRes.sequences.length - 1, prev))
       );
       loadEpisodes();
     } catch (err) {
-      setReaderError(
+      setSequenceError(
         err instanceof Error ? err.message : "Failed to adjust sequence boundary."
       );
     } finally {
@@ -342,7 +434,7 @@ export default function CompanionPage() {
               Anime Japanese Learning Companion
             </h1>
             <p className="text-xs text-slate-500">
-              Utterance-focused subtitle reading · Milestone 3
+              Utterance-focused subtitle reading · Milestone 4
             </p>
           </div>
 
@@ -401,6 +493,7 @@ export default function CompanionPage() {
               utterances={utterances}
               sequences={sequences}
               sequenceStatus={sequenceStatus}
+              sequenceError={sequenceError}
               activeSequenceIndex={activeSequenceIndex}
               sequenceBusy={sequenceBusy}
               isLoading={loadingUtterances}
@@ -427,7 +520,8 @@ export default function CompanionPage() {
               dictionaryResult={dictionaryResult}
               dictionaryLoading={dictionaryLoading}
               dictionaryError={dictionaryError}
-              onRunSmokeAnalysis={() => runAnalysisFor(selection)}
+              onRunSmokeAnalysis={() => runAnalysisFor(selection, "quick")}
+              onGoDeeper={handleGoDeeper}
             />
           </div>
         </div>

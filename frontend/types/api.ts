@@ -151,8 +151,27 @@ export interface AnalysisRequest {
   tier?: AnalysisTier;
 }
 
+export interface OverlayTokenItem {
+  surface: string;
+  lemma: string;
+  reading: string | null;
+  jlpt_level_estimate: string | null;
+  frequency_rank: number | null;
+  common_in_speech: boolean;
+}
+
+export interface LearnerOverlay {
+  learner_level: LearnerLevel;
+  known_vocab_hash: string;
+  above_level_items: OverlayTokenItem[];
+  suppressed_items: string[];
+  learner_notes: string[];
+  overlay_cached: boolean;
+}
+
 export interface AnalysisResponse {
   id: string;
+  core_analysis_id?: string | null;
   episode_id: string | null;
   utterance_id: string | null;
   provider: string;
@@ -173,6 +192,8 @@ export interface AnalysisResponse {
   natural_translation: string;
   why_this_expression: string;
   why_not_alternatives: string[];
+  alternative_note?: string | null;
+  matched_confusable_canonical?: string | null;
   nuance: {
     tone: string[];
     register: string;
@@ -200,6 +221,8 @@ export interface AnalysisResponse {
   }>;
   other_important_uses: string[];
   related_expressions: string[];
+  learner_notes?: string[];
+  overlay?: LearnerOverlay | null;
   disclaimer: string | null;
 }
 
@@ -295,6 +318,7 @@ export interface EpisodeContextsResponse {
   segmentation_version: string;
   segmentation_hash: string | null;
   sequence_count: number;
+  error_message?: string | null;
   sequences: SequenceContext[];
 }
 

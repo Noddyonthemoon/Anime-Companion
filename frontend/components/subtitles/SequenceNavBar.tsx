@@ -11,6 +11,7 @@ interface SequenceNavBarProps {
   sequences: SequenceContext[];
   activeSequenceIndex: number;
   sequenceStatus: string;
+  sequenceError?: string | null;
   isBusy?: boolean;
   selectedSelection?: SelectionTarget | null;
   onSelectSequence: (index: number) => void;
@@ -22,6 +23,7 @@ export function SequenceNavBar({
   sequences,
   activeSequenceIndex,
   sequenceStatus,
+  sequenceError = null,
   isBusy = false,
   selectedSelection = null,
   onSelectSequence,
@@ -36,27 +38,36 @@ export function SequenceNavBar({
         ? "Sequence context skipped (reading & NLP active)."
         : sequenceStatus === "failed"
           ? "Sequence context generation failed (recoverable — reading & NLP active)."
-          : "Sequence context has not been generated for this episode yet.";
+          : "Sequence context has not been generated yet (upload is deterministic & zero-LLM).";
 
     return (
       <section
         aria-label="Sequence navigation"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700"
+        className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-1.5 ${
+          sequenceStatus === "failed"
+            ? "border-amber-300 bg-amber-50 text-amber-900"
+            : "border-slate-200 bg-white text-slate-700"
+        }`}
       >
-        <span>{statusLabel}</span>
-        {onGenerateSequenceContext && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => onGenerateSequenceContext({ skipSequenceContext: false, force: false })}
-            className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-          >
-            {isBusy
-              ? "Generating..."
-              : sequenceStatus === "failed"
-                ? "Retry sequence context"
-                : "Generate sequence context"}
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span>{statusLabel}</span>
+          {onGenerateSequenceContext && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onGenerateSequenceContext({ skipSequenceContext: false, force: false })}
+              className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {isBusy
+                ? "Generating..."
+                : sequenceStatus === "failed"
+                  ? "Retry sequence context"
+                  : "Generate sequence context"}
+            </button>
+          )}
+        </div>
+        {sequenceError && (
+          <p className="text-[11px] text-amber-800 break-words">{sequenceError}</p>
         )}
       </section>
     );

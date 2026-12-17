@@ -17,8 +17,12 @@ from app.schemas.sequence import (
     SequenceInferenceOut,
     SequenceSettingOut,
 )
-from app.services.llm import get_llm_provider
-from app.services.llm.base import LLMProvider
+from app.services.llm import (
+    LLMAnalysisError,
+    LLMConfigurationError,
+    LLMProvider,
+    get_llm_provider,
+)
 from app.services.segmentation.base_grouper import (
     build_base_groups,
     compute_segmentation_hash,
@@ -122,6 +126,7 @@ def get_episode_contexts(db: Session, episode_id: str) -> EpisodeContextsRespons
         segmentation_version=episode.segmentation_version,
         segmentation_hash=episode.segmentation_hash,
         sequence_count=len(ordered),
+        error_message=episode.error_message if episode.sequence_status == "failed" else None,
         sequences=[_sequence_to_out(seq) for seq in ordered],
     )
 
@@ -197,9 +202,8 @@ def segment_episode(
         db.commit()
         return get_episode_contexts(db, episode_id)
 
-    llm = provider or get_llm_provider(settings)
-
     try:
+        llm = provider or get_llm_provider(settings)
         base_groups = build_base_groups(
             utterances=utterances,
             cues_by_id=cues_by_id,
@@ -219,7 +223,8 @@ def segment_episode(
             provider=llm,
             prompt_version=settings.sequence_prompt_version,
             schema_version=settings.sequence_schema_version,
-            batch_size=settings.sequence_batch_size,
+            batch_size=settings.resolved_sequence_batch_size(),
+            max_batch_prompt_tokens=settings.sequence_max_batch_prompt_tokens,
         )
 
         # Clear previous sequences idempotently & invalidate stale analysis caches if hash changed
@@ -265,15 +270,20 @@ def segment_episode(
         episode.status = "ready"
         episode.error_message = None
         db.commit()
-    except (SegmentationReviewError, SequenceGenerationError, SegmentationError) as exc:
+    except (
+        SegmentationReviewError,
+        SequenceGenerationError,
+        SegmentationError,
+        LLMAnalysisError,
+        LLMConfigurationError,
+    ) as exc:
         db.rollback()
         ep_reload = db.get(Episode, episode_id)
         if ep_reload is not None:
             ep_reload.sequence_status = "failed"
-            ep_reload.status = "failed"
+            ep_reload.status = "ready"
             ep_reload.error_message = str(exc)
             db.commit()
-        raise SegmentationError(str(exc)) from exc
 
     return get_episode_contexts(db, episode_id)
 
@@ -355,7 +365,8 @@ def adjust_sequence_boundary(
             provider=llm,
             prompt_version=settings.sequence_prompt_version,
             schema_version=settings.sequence_schema_version,
-            batch_size=settings.sequence_batch_size,
+            batch_size=settings.resolved_sequence_batch_size(),
+            max_batch_prompt_tokens=settings.sequence_max_batch_prompt_tokens,
         )[0]
 
         for uid in next_seq.utterance_ids:
@@ -426,7 +437,8 @@ def adjust_sequence_boundary(
             provider=llm,
             prompt_version=settings.sequence_prompt_version,
             schema_version=settings.sequence_schema_version,
-            batch_size=settings.sequence_batch_size,
+            batch_size=settings.resolved_sequence_batch_size(),
+            max_batch_prompt_tokens=settings.sequence_max_batch_prompt_tokens,
         )
         left_ctx, right_ctx = generated[0], generated[1]
 

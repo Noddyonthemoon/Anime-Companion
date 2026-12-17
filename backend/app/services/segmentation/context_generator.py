@@ -8,18 +8,24 @@ import logging
 from pydantic import ValidationError
 
 from app.schemas.sequence import SequenceBatchContextResponse, SequenceContextPayload
+from app.services.analysis.prompt_builder import estimate_tokens
 from app.services.llm.base import LLMProvider, SequenceInputItem
 from app.services.segmentation.llm_reviewer import ReviewedSequencePlan
 
 logger = logging.getLogger(__name__)
+
+MAX_UTTERANCE_CHARS_IN_BATCH = 140
+MAX_UTTERANCES_RENDERED_PER_SEQ = 8
 
 
 class SequenceGenerationError(RuntimeError):
     """Raised when batched sequence context generation fails after bounded repair retry."""
 
 
-def _clamp_batch_size(batch_size: int) -> int:
-    return max(5, min(10, batch_size))
+def _clamp_batch_size(batch_size: int, provider_name: str) -> int:
+    if provider_name == "gemini":
+        return max(1, min(4, batch_size))
+    return max(1, min(10, batch_size))
 
 
 def build_sequence_input_item(
@@ -58,6 +64,13 @@ def build_sequence_input_item(
     )
 
 
+def _compact_utterance_line(uid: str, text: str) -> str:
+    clean = text.replace("\n", " / ").strip()
+    if len(clean) > MAX_UTTERANCE_CHARS_IN_BATCH:
+        clean = clean[: MAX_UTTERANCE_CHARS_IN_BATCH - 1] + "…"
+    return f"  [{uid}] {clean}"
+
+
 def _build_batch_prompt(
     batch_items: list[SequenceInputItem],
     prompt_version: str,
@@ -81,10 +94,52 @@ def _build_batch_prompt(
             f"participants={list(item.participants) if item.participants else None} | "
             f"turn_order={list(item.turn_order)}"
         )
-        for uid, text in item.utterances:
-            lines.append(f"  [{uid}] {text.replace(chr(10), ' / ')}")
+        utts = item.utterances
+        if len(utts) > MAX_UTTERANCES_RENDERED_PER_SEQ:
+            head = utts[:5]
+            tail = utts[-3:]
+            omitted = len(utts) - len(head) - len(tail)
+            for uid, text in head:
+                lines.append(_compact_utterance_line(uid, text))
+            lines.append(f"  [... {omitted} intermediate utterance(s) omitted for brevity ...]")
+            for uid, text in tail:
+                lines.append(_compact_utterance_line(uid, text))
+        else:
+            for uid, text in utts:
+                lines.append(_compact_utterance_line(uid, text))
     lines.append("</subtitle_context>")
     return "\n".join(lines)
+
+
+def _plan_token_bounded_batches(
+    items: list[SequenceInputItem],
+    max_batch_size: int,
+    max_batch_prompt_tokens: int,
+    prompt_version: str,
+    schema_version: str,
+) -> list[tuple[list[SequenceInputItem], str]]:
+    batches: list[tuple[list[SequenceInputItem], str]] = []
+    idx = 0
+    while idx < len(items):
+        take = min(max_batch_size, len(items) - idx)
+        while take > 1:
+            candidate = items[idx : idx + take]
+            prompt_text = _build_batch_prompt(candidate, prompt_version, schema_version)
+            if estimate_tokens(prompt_text) <= max_batch_prompt_tokens:
+                break
+            take -= 1
+        final_batch = items[idx : idx + take]
+        final_prompt = _build_batch_prompt(final_batch, prompt_version, schema_version)
+        if take < min(max_batch_size, len(items) - idx):
+            logger.warning(
+                "sequence_batch_shrunk_for_budget batch_size=%d estimated_tokens=%d max_tokens=%d",
+                take,
+                estimate_tokens(final_prompt),
+                max_batch_prompt_tokens,
+            )
+        batches.append((final_batch, final_prompt))
+        idx += take
+    return batches
 
 
 def _validate_batch_response(
@@ -126,17 +181,22 @@ def generate_contexts_in_batches(
     prompt_version: str,
     schema_version: str,
     batch_size: int = 8,
+    max_batch_prompt_tokens: int = 1600,
 ) -> list[SequenceContextPayload]:
     if not items:
         return []
 
-    effective_batch_size = _clamp_batch_size(batch_size)
+    effective_batch_size = _clamp_batch_size(batch_size, provider.provider_name)
+    planned_batches = _plan_token_bounded_batches(
+        items=items,
+        max_batch_size=effective_batch_size,
+        max_batch_prompt_tokens=max_batch_prompt_tokens,
+        prompt_version=prompt_version,
+        schema_version=schema_version,
+    )
     results: list[SequenceContextPayload] = []
 
-    for batch_idx, start in enumerate(range(0, len(items), effective_batch_size)):
-        batch = items[start : start + effective_batch_size]
-        prompt_text = _build_batch_prompt(batch, prompt_version, schema_version)
-
+    for batch_idx, (batch, prompt_text) in enumerate(planned_batches):
         last_error: Exception | None = None
         repair_instruction: str | None = None
         batch_outputs: list[SequenceContextPayload] | None = None

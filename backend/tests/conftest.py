@@ -19,6 +19,7 @@ def test_settings(tmp_path: Path) -> Settings:
     upload_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "test.db"
     return Settings(
+        _env_file=None,
         app_env="test",
         data_dir=data_dir,
         upload_dir=upload_dir,

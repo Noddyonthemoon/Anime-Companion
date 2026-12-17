@@ -14,6 +14,9 @@ from app.services.segmentation.base_grouper import BaseGroup
 
 logger = logging.getLogger(__name__)
 
+MAX_REVIEW_WINDOW_GROUPS = 25
+MAX_PREVIEW_CHARS = 72
+
 
 class SegmentationReviewError(RuntimeError):
     """Raised when LLM group review produces malformed output or attempts to split groups."""
@@ -24,6 +27,13 @@ class ReviewedSequencePlan:
     utterances: tuple
     speaker_labels: tuple[str | None, ...]
     suggested_label: str | None
+
+
+def _compact_preview(bg: BaseGroup) -> str:
+    joined = " / ".join(u.text.replace("\n", " ").strip() for u in bg.utterances[:2])
+    if len(joined) > MAX_PREVIEW_CHARS:
+        return joined[: MAX_PREVIEW_CHARS - 1] + "…"
+    return joined
 
 
 def _build_review_prompt(groups: list[BaseGroupSummary]) -> str:
@@ -37,7 +47,7 @@ def _build_review_prompt(groups: list[BaseGroupSummary]) -> str:
         "<subtitle_context>",
     ]
     for g in groups:
-        lines.append(f"[{g.base_group_id}] ({len(g.utterance_ids)} utterances): {g.preview_text}")
+        lines.append(f"[{g.base_group_id}] ({len(g.utterance_ids)} utts): {g.preview_text}")
     lines.append("</subtitle_context>")
     return "\n".join(lines)
 
@@ -82,43 +92,52 @@ def review_base_groups_with_llm(
     if not base_groups:
         return []
 
-    summaries = [
-        BaseGroupSummary(
-            base_group_id=bg.base_group_id,
-            utterance_ids=tuple(u.id for u in bg.utterances),
-            preview_text=" / ".join(u.text.replace("\n", " ") for u in bg.utterances[:3]),
-            gap_before_ms=bg.gap_before_ms,
-        )
-        for bg in base_groups
-    ]
-    prompt_text = _build_review_prompt(summaries)
-
-    last_error: Exception | None = None
-    repair_instruction: str | None = None
-    for attempt in range(2):
-        raw_json, stats = provider.review_base_groups(
-            summaries, prompt_text, repair_instruction=repair_instruction
-        )
-        logger.info(
-            "sequence_review provider=%s model=%s attempt=%d groups=%d tokens=%d latency_ms=%.2f",
-            provider.provider_name,
-            provider.model_name,
-            attempt + 1,
-            len(summaries),
-            stats.total_tokens,
-            stats.latency_ms,
-        )
-        try:
-            data = json.loads(raw_json)
-            parsed = SequenceReviewResponse.model_validate(data)
-            return _validate_merge_only(parsed, base_groups)
-        except (json.JSONDecodeError, ValidationError, SegmentationReviewError) as exc:
-            last_error = exc
-            repair_instruction = (
-                f"Previous JSON failed validation ({exc}). "
-                "Return valid JSON matching SequenceReviewResponse preserving exact base_group_ids."
+    all_plans: list[ReviewedSequencePlan] = []
+    for start in range(0, len(base_groups), MAX_REVIEW_WINDOW_GROUPS):
+        window = base_groups[start : start + MAX_REVIEW_WINDOW_GROUPS]
+        summaries = [
+            BaseGroupSummary(
+                base_group_id=bg.base_group_id,
+                utterance_ids=tuple(u.id for u in bg.utterances),
+                preview_text=_compact_preview(bg),
+                gap_before_ms=bg.gap_before_ms,
             )
+            for bg in window
+        ]
+        prompt_text = _build_review_prompt(summaries)
 
-    raise SegmentationReviewError(
-        f"Sequence review failed after bounded repair retry: {last_error}"
-    )
+        last_error: Exception | None = None
+        repair_instruction: str | None = None
+        window_plans: list[ReviewedSequencePlan] | None = None
+        for attempt in range(2):
+            raw_json, stats = provider.review_base_groups(
+                summaries, prompt_text, repair_instruction=repair_instruction
+            )
+            logger.info(
+                "sequence_review provider=%s model=%s attempt=%d groups=%d tokens=%d latency_ms=%.2f",
+                provider.provider_name,
+                provider.model_name,
+                attempt + 1,
+                len(summaries),
+                stats.total_tokens,
+                stats.latency_ms,
+            )
+            try:
+                data = json.loads(raw_json)
+                parsed = SequenceReviewResponse.model_validate(data)
+                window_plans = _validate_merge_only(parsed, window)
+                break
+            except (json.JSONDecodeError, ValidationError, SegmentationReviewError) as exc:
+                last_error = exc
+                repair_instruction = (
+                    f"Previous JSON failed validation ({exc}). "
+                    "Return valid JSON matching SequenceReviewResponse preserving exact base_group_ids."
+                )
+
+        if window_plans is None:
+            raise SegmentationReviewError(
+                f"Sequence review failed after bounded repair retry: {last_error}"
+            )
+        all_plans.extend(window_plans)
+
+    return all_plans

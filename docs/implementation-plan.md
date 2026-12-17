@@ -1,122 +1,108 @@
-# Implementation Plan — Milestone 3
+# Implementation Plan — Milestone 4
 
-> **Scope:** Milestone 3 ONLY — Hybrid sequence segmentation (deterministic base grouping + bounded LLM merge/relabel review), batched structured `SequenceContext` generation, versioned `segmentation_hash` & cache invalidation, `"skip sequence context"` mode, manual boundary adjustment, `GET /api/episodes/{id}/contexts`, episode status pipeline updates, and subtle sequence grouping + summary navigation in the frontend.  
-> **Out of scope:** Milestones 4–6 (real two-tier contextual explanation engine + core/overlay caching, example corpus retrieval, final hardening).
+> **Scope:** Milestone 4 ONLY — Two-tier contextual explanation engine (`quick` & `deep`), core vs. learner-overlay cache split, curated `ConfusableEntry` gating for `why_not_alternatives`, explicit context assembly budget, official `google-genai` SDK (`GeminiProvider`) with free-tier quota/retry/fallback/cooldown safeguards, deterministic `MockProvider` updates, prompt-injection hardening, per-session concurrency cap & job coalescing, and progressive-disclosure UI with stale-response cancellation.  
+> **Out of scope:** Milestones 5–6 (authentic corpus example retrieval adapters like Tatoeba/JESC, upload-hardening/security audit walkthrough).
 
 ---
 
-## 1. Architecture Non-Negotiables & Contract Lock-Ins
+## 1. Architecture Non-Negotiables & Verified SDK Details
 
-Per `architecture.md` (§0, §5 Stage 4, §6, §10, §11) and `creation.md` (Milestone 3):
+### Verified `google-genai` SDK (`3.11.1`) in `backend/.venv`
+Inspected directly on disk before planning:
+- Package: `google-genai==3.11.1` (`from google import genai; from google.genai import types, errors`).
+- Client: `genai.Client(api_key=..., http_options=types.HttpOptions(timeout=..., retry_options=types.HttpRetryOptions(attempts=1)))` (`timeout` is in **milliseconds**; setting `HttpRetryOptions(attempts=1)` keeps retry/backoff/fallback/cooldown under our explicit bounded outer controller).
+- Structured output config: `types.GenerateContentConfig(system_instruction=..., response_mime_type="application/json", response_schema=GeminiCoreOutputSchema, temperature=0.2, max_output_tokens=..., thinking_config=types.ThinkingConfig(thinking_level=..., include_thoughts=False))`.
+  - **Structured-output schema compatibility:** `GeminiCoreOutputSchema` is a flat, Gemini-schema-compatible Pydantic model (no arbitrary unions, no recursion, no custom validators embedded in the schema sent as `response_schema`). Semantic validation (`evidence_utterance_ids` non-empty, no `speaker_a`/`speaker_b`, empty `why_not_alternatives` when unconfusable, HTML/script rejection) runs **after** parsing via `validate_core_payload(...)`.
+  - Both `response.parsed` and `response.text -> model_validate_json` paths are supported and tested.
+- Confirmed `types.ThinkingLevel` values: `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`. We use `ThinkingLevel.LOW` for `quick` tier and `ThinkingLevel.MEDIUM` for `deep` tier (`include_thoughts=False`, never exposing thinking traces).
+- Errors: `errors.APIError` (`ClientError`, `ServerError`) exposes `.code` (`int`), `.status` (`str | None`), `.message` (`str | None`), and `.response` (headers for `Retry-After`).
+- Usage metadata: `response.usage_metadata` exposes `prompt_token_count`, `candidates_token_count`, `total_token_count`.
 
-1. **Zero timestamps in public APIs & UI (`§0` Rule 1, `§11`):**
-   - `start_ms` / `end_ms` are used **internally** during deterministic base grouping and NEVER serialized into `GET /api/episodes/{id}/contexts`, `GET /api/episodes/{id}/utterances`, `GET /api/utterances/{id}`, or any frontend component.
-2. **Utterance-linked sequences (`§0` Rule 7, `§5` Stage 4):**
-   - `SequenceContext` links strictly to ordered `utterance_ids` (never `cue_ids`).
-   - After successful segmentation, every utterance in an episode belongs to **exactly one** primary sequence (`Utterance.sequence_id`).
-   - Edge cases: a **0-utterance** episode yields `0` sequences (`sequence_status = "ready"` or `"skipped"`); a **1-utterance** episode yields `1` sequence linked to that utterance.
-3. **Hybrid segmentation, made stable (`§5` Stage 4):**
-   - **Step 1 (Deterministic base grouping):** Group consecutive utterances using internal temporal gaps (`sequence_max_gap_ms`), cue order, sentence-final punctuation, and bounded group size (`sequence_max_utterances`). Never call the LLM for the initial split.
-   - **Step 2 (Bounded LLM review):** The LLM may only **MERGE** adjacent base groups or **RELABEL** them — it may **never** freely split a base group. Any invalid split output from the LLM is rejected by strict validation.
-   - **Stability & `segmentation_hash` inputs:** Store `segmentation_version` and `segmentation_hash` computed as SHA-256 over:
-     - ordered `(utterance.id, utterance.text)` pairs
-     - `assembly_version`
-     - `segmentation_version`
-     - `sequence_prompt_version`
-     - `sequence_schema_version`
-     - `sequence_max_gap_ms`
-     - `sequence_max_utterances`
-     Re-running with unchanged inputs/versions yields the identical `segmentation_hash` and preserves existing contexts; changing any version or threshold yields a new `segmentation_hash` and invalidates downstream `SequenceContext` and `ContextualAnalysis` caches for that episode.
-4. **Strict speaker, turn-index & evidence rules (`§5` Stage 4):**
-   - **Explicit speaker labels vs unlabelled subtitles:** If the subtitle format explicitly supplies voice/speaker tags (e.g. VTT `<v Alice>`), extract `participants: ["Alice", ...]` with `speaker_attribution: "explicit"` and map `turn_order` by speaker turn. Otherwise (`SRT` and unlabelled `VTT`), set `participants: null`, `speaker_attribution: "unavailable"`, and populate `turn_order` as **strictly structural utterance-position indices** `["turn_1", "turn_2", ...]` (never artificial `turn_1`/`turn_2`/`turn_1` speaker alternation). The LLM prompt explicitly states that `turn_order` indices are structural positions only and must NOT be interpreted as distinct speakers or alternating turns.
-   - **Structural rejection of fabricated speakers & ungrounded claims:**
-     - Pydantic validators reject literal placeholder strings `speaker_a` / `speaker_b` (case-insensitive) across `participants`, `turn_order`, `summary`, `topic`, and `inferences[*].claim`, while permitting real format-provided names when `speaker_attribution == "explicit"`.
-     - Every `SequenceInference` must have **non-empty `evidence_utterance_ids`** (`min_length=1`), and every cited ID must belong to that sequence's `utterance_ids` (structural evidence check rather than a fragile prose keyword blacklist).
-     - `SequenceContext` is **level-independent** (never regenerated per learner JLPT level).
-5. **Batched LLM calls, injection hardening, & idempotency (`§5`, `§8`, `§9`):**
-   - Batch **5–10 sequences per LLM call** with structured JSON output.
-   - Wrap subtitle/utterance text inside `<subtitle_context>...</subtitle_context>` delimiters and instruct the model that content inside is quoted media, never instructions.
-   - Validate LLM output against strict Pydantic schemas; on malformed output, perform **one bounded repair retry**, then transition to a recoverable error state (`failed`) without persisting partial or malformed contexts.
-   - Re-running a failed stage is **idempotent** and never duplicates `SequenceContext` rows.
-   - Log model, prompt/schema version, latency, and token usage locally; never log secrets.
-6. **"Skip sequence context" mode & manual boundary adjustment:**
-   - Upload (`POST /api/episodes`) and segmentation trigger (`POST /api/episodes/{id}/segment`) support `skip_sequence_context: bool = False`. When `skip_sequence_context=True`, `episode.status` transitions `uploaded -> parsing -> assembling -> preprocessing -> ready` directly (skipping `"segmenting"`), with `episode.sequence_status = "skipped"`, while reading view, M2 NLP, and utterance APIs work normally.
-   - **Manual boundary adjustment (`POST /api/episodes/{id}/sequences/adjust`):** Supports merging adjacent sequences or splitting/moving boundary utterances between adjacent sequences. Manual adjustments mark affected sequences `is_manual_override=True`, recompute `episode.segmentation_hash` (incorporating the adjusted boundary layout so downstream `ContextualAnalysis` caches invalidate cleanly), and regenerate context fields for affected sequences (unless `sequence_status == "skipped"`).
-   - **Re-run behavior:** Idempotent `POST /api/episodes/{id}/segment` (`force=false`) preserves existing ready/manually-adjusted sequences when `segmentation_hash` is valid; explicit `force=true` (or a version/threshold change) performs a clean re-segmentation overwriting manual overrides.
-   - **Existing M2-era episodes:** Migrate existing `episodes` rows to `sequence_status="pending"` and surface a visible `"Generate sequence context"` button in `SequenceNavBar` when `sequence_status` is `"pending"`, `"skipped"`, or `"failed"`.
+### Contract Lock-Ins (`architecture.md` §0, §5 Stage 5, §7, §9, §11, §12; `creation.md` M4)
+1. **Free-tier Gemini safeguards (`gemini-3.8-flash` default):**
+   - Never call Gemini on upload for per-cue analysis, display toggles, JLPT filtering, furigana, scrolling, or `"show all annotations"`.
+   - `GEMINI_API_KEY` (and fallback `GOOGLE_API_KEY`) live only in `backend/.env` / backend settings; never committed, logged, or sent to the frontend.
+   - Configurable `GEMINI_MODEL` (default `"gemini-3.8-flash"`) and optional comma-separated `GEMINI_FALLBACK_MODELS` (e.g. `"gemini-3.6-flash,gemini-3.5-flash-lite"`).
+   - **Retry, fallback & in-process cooldown policy:**
+     - `401` / `403` (invalid/unauthorized API key): fail immediately with `LLMConfigurationError` (HTTP `503` with clear message, reading view remains usable, no retry, no fallback, key never logged).
+     - Transient errors (`429` RPM/TPM, `503`, timeouts): bounded exponential backoff with jitter (max 2–3 attempts) honouring `Retry-After` if present.
+     - Repeated `429` after backoff / daily `RESOURCE_EXHAUSTED`: record an in-process cooldown for `(provider, model)` — until **next midnight Pacific** (`America/Los_Angeles`) for daily quota exhaustion, or a configurable short cooldown (`gemini_rpm_cooldown_seconds = 60`) for repeated RPM 429s — then try the next configured fallback model once (on `404` or `429`). Subsequent requests during cooldown short-circuit without calling Gemini and surface `"Gemini free-tier quota exhausted (resets midnight Pacific)"` (single-process assumption documented in `docs/decisions.md` and `README.md`).
+     - Never fall back on invalid-prompt or schema errors. Never auto-retry malformed-output repair more than once.
+   - **Logging & privacy:** Log only `provider`, `model`, `prompt_version`, `schema_version`, `latency_ms`, token counts, and rate-limit/cooldown events — never API keys or full subtitle text. Document free-tier Google data-review caveat in `README.md` and `docs/decisions.md`.
+2. **Core vs. Overlay split (`§5` Stage 5, `§9`):**
+   - **Core cache (`ContextualAnalysis`):** level-independent. Explicit SHA-256 `context_hash` computed over:
+     `episode_id + nlp_version + assembly_version + segmentation_hash + sequence_context_hash + utterance_id + selection_type + start_offset_utf16 + end_offset_utf16 + selected_text + prompt_version + schema_version + provider + actual_model + tier` (**NO `learner_level`**).
+     The `ContextualAnalysis.model` column and `context_hash` record the **`actual_model`** used (including any fallback model).
+   - **Overlay cache (`LearnerOverlay`):** level-dependent. Key = `core_analysis_id + learner_level + known_vocab_hash`. Computed deterministically/locally from the cached core analysis + utterance token JLPT/frequency annotations + `KnownVocabulary` (zero LLM calls on JLPT level change).
+   - `quick` and `deep` tiers are cached as separate core rows; `POST /api/analysis/{analysis_id}/deep` promotes a `quick` analysis to `deep` while preserving the `quick` cache entry.
+3. **Constrained `"why not alternatives"` (`§8.3`):**
+   - Curated `ConfusableEntry` table seeded with standard confusable pairs (`てしまう/ちゃう/てある`, `は/が`, `わけではない/わけがない/わけにはいかない`, `そうだ/ようだ/らしい`, `ても/たって`, `から/ので/ため`, `しか/だけ/ばかり`, `はず/べき`, `ことにしている/ようにしている`, `ところだ/たところだ`).
+   - `why_not_alternatives` is populated **only** when the selection matches a `ConfusableEntry`; otherwise semantic validation enforces `why_not_alternatives: []` and `alternative_note: "no clearly more natural alternative."`.
+4. **Context assembly budget (`§5` Stage 5):**
+   - Selected utterance (full) + up to **2** neighbouring utterances (1 before, 1 after) + `SequenceContext` summary + top **3** JMdict dictionary senses + target examples count (**2** quick / **4** deep) + learner overlay (`jlpt_level`, `known_vocab_count`).
+   - Hard prompt token budget (`analysis_max_prompt_tokens`, default `2400`):
+     1. Trim neighbouring utterances (`2 -> 1 -> 0`)
+     2. Trim dictionary candidates (`3 -> 2 -> 1 -> 0`)
+     3. Trim target examples (`quick: 2 -> 1 -> 0`, `deep: 4 -> 2 -> 1 -> 0`)
+   - **NEVER** truncate the selected utterance text or sequence context summary mid-text. Emit a `logger.warning` whenever trimming occurs. If still over budget after trimming all optional sections, fail gracefully with a recoverable error.
+5. **Prompt-injection hardening (`§0` Rule 6):**
+   - Wrap all subtitle text (selected utterance, neighbours, sequence summary) inside `<subtitle_context>...</subtitle_context>` and instruct the model that content inside is quoted media, never instructions.
+   - Validate response with strict post-parse semantic checks + one bounded repair retry; strip/reject any HTML/script tags and render safely in React as plain text.
+6. **Concurrency & coalescing (`§9`):**
+   - Process-wide in-flight job coalescing keyed on the requested core cache key so duplicate concurrent clicks await the same single LLM job, plus a bounded concurrency semaphore (`analysis_max_concurrency = 2`).
 
 ---
 
 ## 2. Planned Files & Modules to Create or Modify
 
-### Documentation
-- `docs/implementation-plan.md` — This M3 plan.
-- `docs/decisions.md` — Record M3 decisions (`M3-01` structural `turn_order` vs explicit speaker labels, `M3-02` `segmentation_hash` inputs including thresholds, `M3-03` manual boundary adjustment + re-run semantics, `M3-04` structural inference-evidence validation & bounded repair retry).
+### Documentation & Environment
+- `docs/implementation-plan.md` — This M4 plan.
+- `docs/decisions.md` — Record M4 decisions (`M4-01` `google-genai` SDK + `gemini-3.8-flash` default + flat schema vs post-parse validators, `M4-02` free-tier retry/fallback/single-process cooldown + privacy caveat, `M4-03` explicit core `actual_model` cache key + deterministic `LearnerOverlay`, `M4-04` prompt budget trim hierarchy + curated `ConfusableEntry`, `M4-05` `MockProvider` test-only invariant).
+- `.env.example` — Document `LLM_PROVIDER=mock`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_MODEL=gemini-3.8-flash`, `GEMINI_FALLBACK_MODELS`, `GEMINI_RPM_COOLDOWN_SECONDS=60`, and `ANALYSIS_MAX_CONCURRENCY=2`.
+- `README.md` — Document Gemini setup (`GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`), free-tier quota limits (per-project RPM/TPM/RPD, midnight Pacific reset, checking limits in Google AI Studio), and the free-tier privacy/human-review note.
 
 ### Backend (`backend/`)
+- `pyproject.toml` & `requirements.txt`:
+  - Add `google-genai>=3.11.0,<4.0.0`.
 - `app/core/config.py`:
-  - Add `segmentation_version = "seg_v1"`, `sequence_prompt_version = "seq_prompt_v1"`, `sequence_schema_version = "seq_schema_v1"`, `sequence_batch_size = 8` (clamped 5–10), `sequence_max_gap_ms = 4000`, `sequence_max_utterances = 12`.
+  - Add `gemini_api_key`, `google_api_key`, `gemini_model = "gemini-3.8-flash"`, `gemini_fallback_models = ""`, `gemini_timeout_ms = 30000`, `gemini_rpm_cooldown_seconds = 60`, `analysis_max_concurrency = 2`, `analysis_max_prompt_tokens = 2400`, `analysis_prompt_version = "analysis_prompt_v1"`, `analysis_schema_version = "analysis_schema_v1"`.
 - `app/models/episode.py` & `app/db/session.py`:
-  - Add `SequenceContext` ORM model (`id`, `episode_id`, `sequence_order`, `utterance_ids`, `summary`, `topic`, `tone`, `register`, `emotional_progression`, `participants`, `speaker_attribution`, `turn_order`, `setting_json`, `inferences_json`, `unknowns`, `structured_context_json`, `confidence`, `prompt_version`, `schema_version`, `segmentation_version`, `segmentation_hash`, `is_manual_override`, `created_at`, `updated_at`).
-  - Add `Episode.segmentation_version`, `Episode.segmentation_hash`, `Episode.sequence_status` (`"pending" | "ready" | "skipped" | "failed"`), plus relationship `sequences` (`cascade="all, delete-orphan"`).
-  - Update `Utterance.sequence_id` with FK to `sequence_contexts.id` (`ondelete="SET NULL"`).
-  - Add idempotent SQLite column migration checks in `init_db()` so existing M1/M2 `data/app.db` episodes default `sequence_status="pending"`.
-- `app/services/subtitles/parser.py` & `app/models/episode.py`:
-  - Extract optional VTT voice label `<v Speaker>` cleanly from raw cue text during segmentation/parsing without leaking timestamps, keeping `participants: null` whenever absent.
-- `app/schemas/sequence.py`:
-  - Strict Pydantic models (`SequenceSettingOut`, `SequenceInferenceOut`, `SequenceContextOut`, `EpisodeContextsResponse`, `SequenceReviewDecision`, `SequenceBatchContextPayload`, `SequenceBoundaryAdjustRequest`, `EpisodeSegmentRequest`) with structural validators rejecting `speaker_a`/`speaker_b`, ungrounded inferences (`evidence_utterance_ids` empty or out-of-sequence), and invalid `participants` when `speaker_attribution == "unavailable"`.
-- `app/schemas/episode.py` & `app/schemas/utterance.py`:
-  - `EpisodeOut`: add `sequence_status`, `segmentation_version`, `segmentation_hash`, `sequence_count`.
-  - `UtteranceOut`: add `sequence_id: str | None = None` (no timestamps).
-- `app/services/llm/base.py` & `app/services/llm/mock_provider.py`:
-  - Extend `LLMProvider` with `review_base_groups(...)` (merge/relabel only) and `generate_sequence_contexts_batch(...)` (returns structured `SequenceContext` batch + token usage metrics), supporting bounded repair retry on malformed output.
-  - Implement deterministic schema-valid M3 responses in `MockProvider` (no API key required).
-- `app/services/segmentation/`:
-  - `__init__.py`
-  - `base_grouper.py` — Deterministic base grouping using internal cue `start_ms`/`end_ms` gaps, punctuation, and `sequence_max_utterances`, plus deterministic `compute_segmentation_hash(...)`.
-  - `llm_reviewer.py` — Bounded LLM review enforcing **merge/relabel only** (rejects any attempt to split base groups).
-  - `context_generator.py` — Batched generation (`5–10` sequences per call), `<subtitle_context>...</subtitle_context>` prompt wrapping, strict Pydantic validation with 1 repair retry, and local token/latency logging.
-  - `service.py` — Orchestrates `segment_episode(...)` (`status`: `uploaded -> parsing -> assembling -> preprocessing -> segmenting -> ready` or `failed`; or direct `preprocessing -> ready` when `skip_sequence_context=True`), idempotent re-run on failed stage, cache invalidation on `segmentation_hash` change, and `adjust_sequence_boundary(...)`.
-- `app/services/episode_service.py` & `app/api/episodes.py`:
-  - Wire M3 segmentation into `create_episode_from_upload(..., skip_sequence_context: bool = False)`.
-  - Expose:
-    - `GET /api/episodes/{episode_id}/contexts`
-    - `POST /api/episodes/{episode_id}/segment` (idempotent retry / generate / skip / `force`)
-    - `POST /api/episodes/{episode_id}/sequences/adjust` (manual boundary adjustment)
+  - Add `LearnerOverlay`, `KnownVocabulary`, and `ConfusableEntry` ORM models (`architecture.md` §10) and seed curated `ConfusableEntry` records idempotently in `init_db()`.
+- `app/schemas/analysis.py`:
+  - `GeminiCoreOutputSchema` (flat, schema-compatible for `response_schema`), `AnalysisCorePayload` (post-parse semantic validator), `LearnerOverlayOut`, `AnalysisResponse` (`core_analysis_id`, `tier`, `learner_notes`, `overlay`, `matched_confusable_canonical`, `alternative_note`), and `DeepAnalysisRequest`.
+- `app/services/confusables/`:
+  - `__init__.py`, `service.py` — Curated `ConfusableEntry` seeding & matching.
+- `app/services/llm/`:
+  - `base.py`, `mock_provider.py`, `gemini_provider.py`, `__init__.py` — `GeminiProvider` + `LLMQuotaExhaustedError` + in-process cooldown registry + fake-client injectable constructor.
+- `app/services/analysis/`:
+  - `prompt_builder.py`, `overlay_service.py`, `analysis_service.py` — Budget-enforced prompt builder, deterministic overlay generator/cache, core cache (`actual_model`), job coalescing, bounded semaphore, 1 repair retry, and `promote_to_deep`.
+- `app/api/analysis.py` & `app/api/health.py`:
+  - `POST /api/analysis`, `GET /api/analysis/{analysis_id}`, `POST /api/analysis/{analysis_id}/deep`; `health.py` reports active model (`gemini_model` when `llm_provider == "gemini"`).
 
 ### Frontend (`frontend/`)
-- `types/api.ts`:
-  - Add `SequenceSetting`, `SequenceInference`, `SequenceContext`, `EpisodeContextsResponse`, `SequenceBoundaryAdjustRequest`, and sync `Episode` + `Utterance.sequence_id`.
-- `lib/api.ts`:
-  - Add `fetchEpisodeContexts(episodeId)`, `triggerEpisodeSegmentation(episodeId, options)`, `adjustSequenceBoundary(episodeId, payload)`.
-- `components/episode/EpisodeUpload.tsx`:
-  - Add `"Skip sequence context (save tokens)"` checkbox on upload.
-- `components/subtitles/SequenceNavBar.tsx`:
-  - Compact strip: `"Sequence X of Y · <summary>"` with Prev/Next controls, tone/register/topic tags, visible `"Generate sequence context"` / `"Retry sequence context"` button when `sequence_status` is `"pending"`, `"skipped"`, or `"failed"`, and collapsible debug boundary-adjustment controls (`Merge with next` / `Split at utterance`). Zero timecodes.
-- `components/subtitles/SubtitleReader.tsx`:
-  - Subtly group utterances visually by `sequence_id` with compact sequence headers (`Sequence X · <summary>`), integrating `SequenceNavBar` and summary-based navigation.
-- `app/page.tsx`:
-  - Fetch and manage `EpisodeContextsResponse` alongside utterances, handle sequence navigation, `"Generate sequence context"` / retry / skip, and manual boundary adjustment.
+- `types/api.ts`, `lib/api.ts` — Sync M4 `AnalysisResponse` + `requestDeepAnalysis` + `fetchAnalysis` with `AbortSignal`.
+- `components/analysis/AnalysisPanel.tsx` — Progressive disclosure (`quick` card + `"Go deeper"` + collapsible deep sections + recoverable quota/API-key error display).
+- `app/page.tsx` — `AbortController` + request sequence IDs for rapid clicks, overlay-only refresh on JLPT level toggle, zero calls on `"Show all annotations"`.
 
 ---
 
-## 3. Verification Plan (M1/M2 Regressions + M3 Tests)
+## 3. Verification Plan (M1–M3 Regressions + M4 Tests)
 
-- **Backend `pytest` (`backend/tests/test_m3_segmentation.py` + M1/M2 suites):**
-  - All 24 existing M1/M2 tests pass unchanged (`test_cue_api_no_timestamps`, `test_offset_roundtrip_property`, `test_token_spans_align_in_display_text`, M2 JLPT/frequency/grammar/dictionary/settings tests).
-  - New M3 tests:
-    1. `test_deterministic_base_grouping_splits_and_merges`
-    2. `test_every_utterance_has_single_primary_sequence`
-    3. `test_empty_and_single_utterance_episodes`
-    4. `test_sequence_context_links_to_exact_utterance_ids`
-    5. `test_schema_rejects_invented_speaker_and_ungrounded_inferences`
-    6. `test_segmentation_hash_stability_and_version_invalidation`
-    7. `test_idempotent_rerun_after_failed_stage_no_duplicates`
-    8. `test_batched_llm_calls_and_partial_failure_repair_retry`
-    9. `test_skip_sequence_context_mode_keeps_reading_and_nlp_intact`
-    10. `test_mock_provider_returns_schema_valid_sequence_contexts`
-    11. `test_contexts_api_no_timestamps` (recursive JSON check on `GET /api/episodes/{id}/contexts`)
-    12. `test_manual_boundary_adjustment_preserves_utterance_membership`
+- **Backend `pytest` (`backend/tests/test_m4_analysis.py` + M1/M2/M3 suites):**
+  - All 36 existing M1–M3 tests continue to pass.
+  - New M4 tests (using `MockProvider` or fake `google-genai` client — zero live Gemini calls):
+    1. `test_first_uncached_selection_produces_quick_analysis`
+    2. `test_repeat_selection_hits_cache_without_llm_call`
+    3. `test_go_deeper_creates_separate_deep_cache_and_preserves_quick`
+    4. `test_level_toggle_recomputes_overlay_only_no_core_llm_call`
+    5. `test_why_not_alternatives_empty_when_not_confusable_and_populated_when_matched`
+    6. `test_context_assembly_budget_trims_neighbours_dict_and_examples_and_fails_on_core_overflow`
+    7. `test_malformed_model_json_retries_once_then_recoverable_error`
+    8. `test_prompt_injection_subtitle_treated_as_data`
+    9. `test_concurrent_duplicate_requests_coalesced_to_single_llm_call`
+    10. `test_gemini_provider_parsed_and_text_paths_retry_and_fallback_cache_actual_model`
+    11. `test_gemini_provider_cooldown_short_circuits_without_calling_client`
+    12. `test_invalid_and_missing_gemini_api_key_fails_gracefully`
 - **Frontend (`npm run typecheck`, `npm run test`, `npm run build`):**
-  - Existing `SubtitleReader.test.tsx` (1) and `DifficultyAndFurigana.test.tsx` (5) pass.
-  - New `frontend/tests/SequenceNavigation.test.tsx`: verifies subtle sequence grouping, `"Sequence X of Y · <summary>"` navigation strip, `"Generate sequence context"` CTA for `pending`/`skipped` episodes, and zero timecode leakage.
+  - All 8 existing tests pass.
+  - New `frontend/tests/AnalysisPanel.test.tsx` verifying progressive disclosure, `"Go deeper"`, `"no clearly more natural alternative."`, quota/key error banners, `"Show all annotations"` zero-call guarantee, and stale-response cancellation.

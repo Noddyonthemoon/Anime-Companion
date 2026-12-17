@@ -105,6 +105,8 @@ def test_every_utterance_has_single_primary_sequence_and_no_llm_split(
         "/api/episodes",
         files={"file": ("coverage.srt", srt_bytes, "application/x-subrip")},
     ).json()
+    assert ep["sequence_status"] == "pending"
+    assert client.post(f"/api/episodes/{ep['id']}/segment").status_code == 200
 
     utts = client.get(f"/api/episodes/{ep['id']}/utterances").json()["utterances"]
     ctxs = client.get(f"/api/episodes/{ep['id']}/contexts").json()["sequences"]
@@ -154,9 +156,14 @@ def test_empty_and_single_utterance_episodes(
     )
     assert ep_res.status_code == 201
     ep = ep_res.json()
-    assert ep["sequence_status"] == "ready"
-    assert ep["sequence_count"] == 1
-    ctx_res = client.get(f"/api/episodes/{ep['id']}/contexts").json()
+    assert ep["status"] == "ready"
+    assert ep["sequence_status"] == "pending"
+    assert ep["sequence_count"] == 0
+
+    seg_res = client.post(f"/api/episodes/{ep['id']}/segment")
+    assert seg_res.status_code == 200
+    ctx_res = seg_res.json()
+    assert ctx_res["sequence_status"] == "ready"
     assert ctx_res["sequence_count"] == 1
     assert len(ctx_res["sequences"][0]["utterance_ids"]) == 1
 
@@ -187,6 +194,7 @@ def test_sequence_context_links_to_exact_utterance_ids_and_turn_rules(
         "/api/episodes",
         files={"file": ("synthetic_jp.srt", srt_bytes, "application/x-subrip")},
     ).json()
+    client.post(f"/api/episodes/{srt_ep['id']}/segment")
     srt_utts = client.get(f"/api/episodes/{srt_ep['id']}/utterances").json()["utterances"]
     srt_ctxs = client.get(f"/api/episodes/{srt_ep['id']}/contexts").json()["sequences"]
     assert len(srt_ctxs) >= 1
@@ -208,6 +216,7 @@ def test_sequence_context_links_to_exact_utterance_ids_and_turn_rules(
         "/api/episodes",
         files={"file": ("explicit.vtt", vtt_explicit, "text/vtt")},
     ).json()
+    client.post(f"/api/episodes/{vtt_ep['id']}/segment")
     vtt_ctxs = client.get(f"/api/episodes/{vtt_ep['id']}/contexts").json()["sequences"]
     assert vtt_ctxs[0]["speaker_attribution"] == "explicit"
     assert vtt_ctxs[0]["participants"] == ["ユイ", "健太"]
@@ -286,7 +295,8 @@ def test_segmentation_hash_stability_and_version_invalidation(
         "/api/episodes",
         files={"file": ("hash_stable.srt", srt_bytes, "application/x-subrip")},
     ).json()
-    first_hash = ep["segmentation_hash"]
+    seg = client.post(f"/api/episodes/{ep['id']}/segment").json()
+    first_hash = seg["segmentation_hash"]
     assert first_hash is not None
 
     # Create a cached ContextualAnalysis row to verify invalidation on version/threshold change
@@ -345,12 +355,14 @@ def test_idempotent_rerun_after_failed_stage_no_duplicates(
         def generate_sequence_contexts_batch(self, items, prompt_text, repair_instruction=None):
             return "{not valid json", LLMUsageStats()
 
-    with pytest.raises(Exception):
-        segment_episode(db_session, ep["id"], test_settings, provider=_AlwaysBrokenProvider())
+    failed_res = segment_episode(db_session, ep["id"], test_settings, provider=_AlwaysBrokenProvider())
+    assert failed_res.sequence_status == "failed"
+    assert failed_res.status == "ready"
+    assert failed_res.error_message
 
     ep_after_fail = client.get(f"/api/episodes/{ep['id']}").json()
     assert ep_after_fail["sequence_status"] == "failed"
-    assert ep_after_fail["status"] == "failed"
+    assert ep_after_fail["status"] == "ready"
     assert db_session.scalars(select(SequenceContext).where(SequenceContext.episode_id == ep["id"])).all() == []
 
     # Idempotent retry with healthy provider succeeds cleanly with no duplicates
@@ -451,6 +463,7 @@ def test_contexts_api_no_timestamps(client: TestClient) -> None:
         "/api/episodes",
         files={"file": ("no_ts_ctx.srt", srt_bytes, "application/x-subrip")},
     ).json()
+    client.post(f"/api/episodes/{ep['id']}/segment")
 
     ctx_res = client.get(f"/api/episodes/{ep['id']}/contexts")
     assert ctx_res.status_code == 200
@@ -465,9 +478,9 @@ def test_manual_boundary_adjustment_preserves_utterance_membership(
         "/api/episodes",
         files={"file": ("manual.srt", srt_bytes, "application/x-subrip")},
     ).json()
-    orig_hash = ep["segmentation_hash"]
 
-    initial = client.get(f"/api/episodes/{ep['id']}/contexts").json()
+    initial = client.post(f"/api/episodes/{ep['id']}/segment").json()
+    orig_hash = initial["segmentation_hash"]
     assert initial["sequence_count"] == 2
     seq0_id = initial["sequences"][0]["sequence_id"]
 
