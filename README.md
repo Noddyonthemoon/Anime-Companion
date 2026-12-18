@@ -260,7 +260,7 @@ See [`.env.example`](.env.example):
 - `GEMINI_API_KEY` / `GOOGLE_API_KEY`: backend-only secret key when `LLM_PROVIDER=gemini`
 - `GEMINI_MODEL`: `gemini-3.8-flash` (legacy/shared fallback)
 - `GEMINI_QUICK_MODEL`: `gemini-3.5-flash-lite`
-- `GEMINI_DEEP_MODEL`: `gemini-3.6-flash`
+- `GEMINI_DEEP_MODEL`: `gemini-3.5-flash-lite`
 - `GEMINI_SEGMENTATION_MODEL`: `gemini-3.5-flash-lite`
 - `GEMINI_FALLBACK_MODELS`: optional comma-separated fallback list (e.g. `gemini-3.6-flash,gemini-3.5-flash-lite`)
 - `GEMINI_TIMEOUT_MS`: `60000`

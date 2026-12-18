@@ -6,6 +6,7 @@ from concurrent.futures import Future
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -34,8 +35,10 @@ from app.schemas.analysis import (
 )
 from app.services.analysis.overlay_service import compute_known_vocab_hash, get_or_compute_learner_overlay
 from app.services.analysis.prompt_builder import (
+    FRAGMENTARY_MAX_PRECEDING_NEIGHBOURS,
     AnalysisBudgetExceededError,
     build_analysis_prompt_context,
+    is_fragmentary_selection,
 )
 from app.services.confusables import ConfusableMatch, ConfusableTokenInfo, get_confusables_service
 from app.services.dictionary import get_dictionary_service
@@ -96,6 +99,44 @@ def compute_sequence_context_hash(seq: SequenceContext | None) -> str:
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()
+
+
+_ENTITY_KATAKANA_RE = re.compile(r"[\u30A0-\u30FFー]{3,}")
+_ENTITY_QUOTED_RE = re.compile(r"[「『\"]([^」』\"]{2,24})[」』\"]")
+
+
+def _extract_sequence_entities(
+    seq_ctx: SequenceContext | None,
+    context_utts: list[Utterance],
+) -> list[str]:
+    """Extract compact named/loanword/title entities without inventing speaker identities."""
+    entities: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        cleaned = val.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            entities.append(cleaned)
+
+    if seq_ctx is not None:
+        if seq_ctx.participants:
+            for p in seq_ctx.participants:
+                _add(str(p))
+        for text_src in (seq_ctx.topic or "", seq_ctx.summary or ""):
+            for m in _ENTITY_QUOTED_RE.findall(text_src):
+                _add(m)
+            for m in _ENTITY_KATAKANA_RE.findall(text_src):
+                _add(m)
+
+    for u in context_utts:
+        for m in _ENTITY_QUOTED_RE.findall(u.text or ""):
+            _add(m)
+        for m in _ENTITY_KATAKANA_RE.findall(u.text or ""):
+            _add(m)
+        if len(entities) >= 6:
+            break
+    return entities[:6]
 
 
 def _utterance_ass_meta_hint(utterance: Utterance) -> str | None:
@@ -588,30 +629,6 @@ def run_analysis(
         else None
     )
 
-    # Neighbouring utterances: quick max 1 (prefer prev, else next), deep max 2 (or 1 if long whole-utterance)
-    neighbours: list[tuple[str, str]] = []
-    prev_utt = db.scalar(
-        select(Utterance)
-        .where(
-            Utterance.episode_id == episode.id,
-            Utterance.utterance_order == utterance.utterance_order - 1,
-        )
-        .limit(1)
-    )
-    if prev_utt is not None:
-        neighbours.append((prev_utt.id, prev_utt.text))
-    if request.tier == "deep" or not neighbours:
-        next_utt = db.scalar(
-            select(Utterance)
-            .where(
-                Utterance.episode_id == episode.id,
-                Utterance.utterance_order == utterance.utterance_order + 1,
-            )
-            .limit(1)
-        )
-        if next_utt is not None:
-            neighbours.append((next_utt.id, next_utt.text))
-
     # Top JMdict short glosses (max 2 quick, 3 deep)
     sense_cap = 2 if request.tier == "quick" else 3
     dict_svc = get_dictionary_service(settings.resolved_jmdict_path())
@@ -624,6 +641,89 @@ def run_analysis(
             dictionary_senses.append("; ".join(sense.glosses))
         if len(dictionary_senses) >= sense_cap:
             break
+
+    is_fragmentary = is_fragmentary_selection(
+        selection_type=request.selection_type,
+        selected_text=request.selected_text,
+        utterance_text=utterance.text,
+        token_count=len(span_tokens) if span_tokens else None,
+        has_dict_match=bool(dictionary_senses),
+    )
+
+    # Adaptive neighbour lookback:
+    # - Fragmentary/short: up to 6 preceding utterances (same sequence if available, oldest -> newest)
+    # - Standard: quick max 1 (prefer prev, else next), deep max 2 (prev + next)
+    neighbours: list[tuple[str, str]] = []
+    neighbour_hints: list[str | None] = []
+    context_utts_for_entities: list[Utterance] = []
+
+    if is_fragmentary:
+        query_stmt = select(Utterance).where(
+            Utterance.episode_id == episode.id,
+            Utterance.utterance_order < utterance.utterance_order,
+        )
+        if utterance.sequence_id:
+            same_seq_prev = list(
+                db.scalars(
+                    query_stmt.where(Utterance.sequence_id == utterance.sequence_id)
+                    .order_by(Utterance.utterance_order.desc())
+                    .limit(FRAGMENTARY_MAX_PRECEDING_NEIGHBOURS)
+                ).all()
+            )
+            if same_seq_prev:
+                prev_utts = list(reversed(same_seq_prev))
+            else:
+                prev_utts = list(
+                    reversed(
+                        db.scalars(
+                            query_stmt.order_by(Utterance.utterance_order.desc()).limit(
+                                FRAGMENTARY_MAX_PRECEDING_NEIGHBOURS
+                            )
+                        ).all()
+                    )
+                )
+        else:
+            prev_utts = list(
+                reversed(
+                    db.scalars(
+                        query_stmt.order_by(Utterance.utterance_order.desc()).limit(
+                            FRAGMENTARY_MAX_PRECEDING_NEIGHBOURS
+                        )
+                    ).all()
+                )
+            )
+        for p_utt in prev_utts:
+            neighbours.append((p_utt.id, p_utt.text))
+            neighbour_hints.append(_utterance_ass_meta_hint(p_utt))
+            context_utts_for_entities.append(p_utt)
+    else:
+        prev_utt = db.scalar(
+            select(Utterance)
+            .where(
+                Utterance.episode_id == episode.id,
+                Utterance.utterance_order == utterance.utterance_order - 1,
+            )
+            .limit(1)
+        )
+        if prev_utt is not None:
+            neighbours.append((prev_utt.id, prev_utt.text))
+            neighbour_hints.append(_utterance_ass_meta_hint(prev_utt))
+            context_utts_for_entities.append(prev_utt)
+        if request.tier == "deep" or not neighbours:
+            next_utt = db.scalar(
+                select(Utterance)
+                .where(
+                    Utterance.episode_id == episode.id,
+                    Utterance.utterance_order == utterance.utterance_order + 1,
+                )
+                .limit(1)
+            )
+            if next_utt is not None:
+                neighbours.append((next_utt.id, next_utt.text))
+                neighbour_hints.append(_utterance_ass_meta_hint(next_utt))
+                context_utts_for_entities.append(next_utt)
+
+    sequence_entities = _extract_sequence_entities(seq_ctx, context_utts_for_entities)
 
     # Curated confusable match (whole-token lemma + POS + span boundaries)
     confusables_svc = get_confusables_service(db)
@@ -664,6 +764,10 @@ def run_analysis(
             learner_level_hint=None,  # keep core prompt level-independent
             known_vocab_count=len(known_lemmas),
             utterance_meta_hint=ass_meta_hint,
+            token_count=len(span_tokens) if span_tokens else None,
+            neighbour_hints=neighbour_hints,
+            sequence_entities=sequence_entities,
+            force_fragmentary=is_fragmentary,
         )
     except AnalysisBudgetExceededError as exc:
         raise LLMAnalysisError(str(exc)) from exc

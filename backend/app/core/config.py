@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     google_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.8-flash"
     gemini_quick_model: str = "gemini-3.5-flash-lite"
-    gemini_deep_model: str = "gemini-3.6-flash"
+    gemini_deep_model: str = "gemini-3.5-flash-lite"
     gemini_segmentation_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_models: str = ""
     gemini_timeout_ms: int = 60000
@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     analysis_max_prompt_tokens: int = 1400
     analysis_quick_max_prompt_tokens: int = 800
     analysis_deep_max_prompt_tokens: int = 1400
-    analysis_prompt_version: str = "analysis_prompt_v2"
+    analysis_prompt_version: str = "analysis_prompt_v3"
     analysis_schema_version: str = "analysis_schema_v2"
 
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"

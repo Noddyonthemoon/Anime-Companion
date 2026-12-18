@@ -880,7 +880,7 @@ class GeminiProvider(LLMProvider):
                 config_builder=_build_analysis_config,
                 plain_json_hint=plain_hint,
                 operation_label=f"contextual_analysis_{ctx.tier}",
-                prompt_version="analysis_prompt_v2",
+                prompt_version="analysis_prompt_v3",
                 schema_version="analysis_schema_v2",
                 tier_key=ctx.tier,
             )
