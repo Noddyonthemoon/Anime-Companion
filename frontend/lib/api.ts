@@ -7,6 +7,7 @@ import type {
   EpisodeContextsResponse,
   EpisodeUpdate,
   EpisodeUtterancesResponse,
+  ExampleSearchResponse,
   HealthResponse,
   SequenceBoundaryAdjustRequest,
   UserSettings,
@@ -213,6 +214,31 @@ export async function lookupDictionary(
     cache: "no-store",
   });
   return parseResponse<DictionaryLookupResponse>(res);
+}
+
+export async function searchExamples(options: {
+  lemma: string;
+  reading?: string | null;
+  senseId?: string | null;
+  senseGloss?: string | null;
+  registerPreference?: "written" | "neutral" | "colloquial" | "slang" | null;
+  langDirection?: string;
+  limit?: number;
+}): Promise<ExampleSearchResponse> {
+  const params = new URLSearchParams({
+    lemma: options.lemma,
+    limit: String(options.limit ?? 4),
+    lang_direction: options.langDirection ?? "ja->en",
+  });
+  if (options.reading) params.set("reading", options.reading);
+  if (options.senseId) params.set("sense_id", options.senseId);
+  if (options.senseGloss) params.set("sense_gloss", options.senseGloss);
+  if (options.registerPreference) params.set("register_preference", options.registerPreference);
+
+  const res = await fetch(`${API_BASE}/api/examples/search?${params.toString()}`, {
+    cache: "no-store",
+  });
+  return parseResponse<ExampleSearchResponse>(res);
 }
 
 export async function fetchSettings(): Promise<UserSettings> {

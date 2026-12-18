@@ -5,6 +5,7 @@ import { isTokenCommonInSpeech } from "../../lib/difficulty";
 import type {
   AnalysisResponse,
   DictionaryLookupResponse,
+  ExampleItem,
   HealthResponse,
   LearnerLevel,
   SelectionTarget,
@@ -34,6 +35,78 @@ const DEFAULT_EXPANDED: Record<SectionKey, boolean> = {
   examples: true,
   more_uses: false,
 };
+
+const REGISTER_BADGE_STYLES: Record<string, string> = {
+  written: "border-slate-300 bg-slate-100 text-slate-700",
+  neutral: "border-sky-200 bg-sky-50 text-sky-700",
+  colloquial: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  slang: "border-rose-200 bg-rose-50 text-rose-700",
+};
+
+function ExampleCard({ ex }: { ex: ExampleItem }) {
+  const isAi = ex.source_type === "ai_generated" || Boolean(ex.is_ai_generated);
+  const regKey = (ex.register || "neutral").toLowerCase();
+  const regClass = REGISTER_BADGE_STYLES[regKey] ?? REGISTER_BADGE_STYLES.neutral;
+
+  return (
+    <div
+      data-example-source-type={isAi ? "ai_generated" : "corpus"}
+      className={`rounded-md p-2 text-xs space-y-1 ${
+        isAi
+          ? "border border-dashed border-violet-300 bg-violet-50/60"
+          : "border border-slate-200 bg-slate-50"
+      }`}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-1.5">
+        <p className="font-medium text-slate-900">{ex.sentence}</p>
+        <div className="flex flex-wrap items-center gap-1 shrink-0">
+          <span
+            data-register-badge={regKey}
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${regClass}`}
+          >
+            {regKey}
+          </span>
+          {isAi && (
+            <span
+              data-ai-badge="true"
+              className="rounded border border-violet-300 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800"
+            >
+              AI-generated example
+            </span>
+          )}
+        </div>
+      </div>
+
+      {ex.reading && <p className="text-[11px] text-slate-500">{ex.reading}</p>}
+      <p className="text-slate-700">{ex.translation}</p>
+
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-slate-500">
+        {isAi ? (
+          <span>AI-generated fallback (not from a corpus)</span>
+        ) : (
+          <>
+            {ex.source_url ? (
+              <a
+                href={ex.source_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-indigo-700 underline decoration-indigo-300 hover:text-indigo-900"
+              >
+                {ex.attribution || ex.source_name}
+              </a>
+            ) : (
+              <span className="font-medium text-slate-600">
+                {ex.attribution || ex.source_name}
+              </span>
+            )}
+            {ex.licence && <span>· {ex.licence}</span>}
+            {ex.corpus_version && <span className="font-mono text-[9px]">({ex.corpus_version})</span>}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function AnalysisPanel({
   health,
@@ -383,7 +456,7 @@ export function AnalysisPanel({
               disabled={isLoading}
               className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
             >
-              {isLoading ? "Loading deep tier..." : "Go deeper (alternatives, nuance & up to 2 examples)"}
+              {isLoading ? "Loading deep tier..." : "Go deeper (alternatives, nuance & up to 4 corpus examples)"}
             </button>
           )}
 
@@ -396,24 +469,52 @@ export function AnalysisPanel({
                 onClick={() => toggleSection("examples")}
                 className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
-                <span>Examples ({analysis.examples.length})</span>
+                <span>
+                  Examples ({analysis.examples.length})
+                  {analysis.example_count_note ? ` · ${analysis.example_count_note}` : ""}
+                </span>
                 <span>{expanded.examples ? "−" : "+"}</span>
               </button>
               {expanded.examples && (
                 <div className="border-t border-slate-100 p-2.5 space-y-2">
-                  {analysis.examples.map((ex, idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-md bg-slate-50 border border-slate-200 p-2 text-xs space-y-0.5"
-                    >
-                      <p className="font-medium text-slate-900">{ex.sentence}</p>
-                      <p className="text-slate-600">{ex.translation}</p>
-                      <p className="text-[11px] text-slate-500">
-                        {ex.source_type === "ai_generated" ? "AI-generated" : ex.source_name} ·{" "}
-                        {ex.register}
-                      </p>
+                  {analysis.examples.length === 0 ? (
+                    <p className="text-xs text-slate-500 italic">
+                      No corpus examples available for this selection yet.
+                    </p>
+                  ) : (
+                    analysis.examples.map((ex, idx) => <ExampleCard key={ex.id ?? idx} ex={ex} />)
+                  )}
+
+                  {analysis.example_sources &&
+                    analysis.example_sources.some((s) => !s.available) && (
+                      <div className="space-y-0.5 text-[10px] text-slate-400 pt-1 border-t border-slate-100">
+                        {analysis.example_sources
+                          .filter((s) => !s.available && s.note)
+                          .map((s) => (
+                            <p key={s.source_name}>
+                              {s.source_name}: {s.note}
+                            </p>
+                          ))}
+                      </div>
+                    )}
+
+                  {analysis.example_link_outs && analysis.example_link_outs.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-500">
+                      <span>More sentences (link-out):</span>
+                      {analysis.example_link_outs.map((lo) => (
+                        <a
+                          key={lo.label}
+                          href={lo.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={lo.note}
+                          className="text-indigo-700 underline decoration-indigo-300 hover:text-indigo-900"
+                        >
+                          {lo.label}
+                        </a>
+                      ))}
                     </div>
-                  ))}
+                  )}
                 </div>
               )}
             </div>
@@ -497,9 +598,10 @@ export function AnalysisPanel({
               </div>
             )}
 
-            {/* Other Uses & Related Expressions (Deep tier) */}
+            {/* Other Uses & Related Expressions (Deep tier + different-sense corpus examples) */}
             {(analysis.other_important_uses.length > 0 ||
-              analysis.related_expressions.length > 0) && (
+              analysis.related_expressions.length > 0 ||
+              (analysis.other_sense_examples && analysis.other_sense_examples.length > 0)) && (
               <div className="rounded-lg border border-slate-200">
                 <button
                   type="button"
@@ -507,11 +609,31 @@ export function AnalysisPanel({
                   onClick={() => toggleSection("more_uses")}
                   className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
-                  <span>Other Uses &amp; Related Expressions</span>
+                  <span>
+                    Other important uses
+                    {analysis.other_sense_examples && analysis.other_sense_examples.length > 0
+                      ? ` (${analysis.other_sense_examples.length} different senses)`
+                      : " & Related Expressions"}
+                  </span>
                   <span>{expanded.more_uses ? "−" : "+"}</span>
                 </button>
                 {expanded.more_uses && (
                   <div className="border-t border-slate-100 p-2.5 text-xs text-slate-700 space-y-2">
+                    {analysis.other_sense_examples && analysis.other_sense_examples.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="font-semibold text-slate-800">Different senses</p>
+                        {analysis.other_sense_examples.map((ex, idx) => (
+                          <div key={ex.id ?? idx} className="space-y-0.5">
+                            {ex.sense && (
+                              <p className="text-[10px] font-medium text-slate-500">
+                                Sense: {ex.sense}
+                              </p>
+                            )}
+                            <ExampleCard ex={ex} />
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {analysis.other_important_uses.length > 0 && (
                       <div>
                         <p className="font-semibold text-slate-800">Other uses</p>

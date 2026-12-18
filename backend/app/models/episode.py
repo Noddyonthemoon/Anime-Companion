@@ -299,6 +299,43 @@ class ConfusableEntry(Base):
     curated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class ExampleSentence(Base):
+    """Retrieved corpus example sentence or fallback AI-generated example (architecture §10)."""
+
+    __tablename__ = "example_sentences"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    lemma_or_phrase: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    sense_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    sentence: Mapped[str] = mapped_column(Text, nullable=False)
+    reading: Mapped[str | None] = mapped_column(Text, nullable=True)
+    translation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    register: Mapped[str] = mapped_column(String(32), nullable=False, default="neutral")
+    source_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    licence: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    attribution: Mapped[str] = mapped_column(String(255), nullable=False)
+    corpus_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    is_ai_generated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ExampleSearchCache(Base):
+    """Level-independent retrieval cache keyed on lemma + sense + lang + corpus_version + register."""
+
+    __tablename__ = "example_search_cache"
+
+    cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    lemma_or_phrase: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    sense_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lang_direction: Mapped[str] = mapped_column(String(16), nullable=False, default="ja->en")
+    corpus_version: Mapped[str] = mapped_column(String(255), nullable=False)
+    register_preference: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    limit_requested: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    result_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class UserSettings(Base):
     __tablename__ = "user_settings"
 

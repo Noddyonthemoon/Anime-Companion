@@ -65,6 +65,9 @@ class GrammarItem(BaseModel):
 
 
 class ExampleItem(BaseModel):
+    id: str | None = None
+    lemma_or_phrase: str | None = None
+    sense_id: str | None = None
     sentence: str
     reading: str | None = None
     translation: str
@@ -75,6 +78,9 @@ class ExampleItem(BaseModel):
     source_name: str
     source_url: str | None = None
     licence: str | None = None
+    attribution: str | None = None
+    corpus_version: str | None = None
+    is_ai_generated: bool = False
 
     model_config = {"populate_by_name": True}
 
@@ -245,6 +251,16 @@ def validate_core_payload(
         sanitize_and_check_text(ex.usage_note, "examples.usage_note")
         if ex.reading:
             sanitize_and_check_text(ex.reading, "examples.reading")
+        reg_raw = (ex.register_label or "neutral").strip().lower()
+        norm_reg = (
+            reg_raw
+            if reg_raw in {"written", "neutral", "colloquial", "slang"}
+            else (
+                "colloquial"
+                if any(tok in reg_raw for tok in ("casual", "spoken", "informal", "colloquial"))
+                else ("written" if any(tok in reg_raw for tok in ("formal", "written", "literary")) else "neutral")
+            )
+        )
         examples.append(
             ExampleItem(
                 sentence=ex.sentence,
@@ -252,7 +268,7 @@ def validate_core_payload(
                 translation=ex.translation,
                 usage_note=ex.usage_note,
                 sense=ex.sense or "contextual",
-                register=ex.register_label or "colloquial",
+                register=norm_reg,
                 source_type="ai_generated",
                 source_name=(
                     "MockProvider (AI-generated example)"
@@ -261,6 +277,9 @@ def validate_core_payload(
                 ),
                 source_url=None,
                 licence=None,
+                attribution="AI-generated fallback (not from a corpus)",
+                corpus_version=None,
+                is_ai_generated=True,
             )
         )
 
@@ -320,6 +339,12 @@ class AnalysisResponse(BaseModel):
     nuance: NuanceInfo
     grammar: list[GrammarItem]
     examples: list[ExampleItem]
+    other_sense_examples: list[ExampleItem] = Field(default_factory=list)
+    example_requested_count: int | None = None
+    example_available_count: int | None = None
+    example_count_note: str | None = None
+    example_sources: list[dict] = Field(default_factory=list)
+    example_link_outs: list[dict] = Field(default_factory=list)
     other_important_uses: list[str]
     related_expressions: list[str]
     learner_notes: list[str] = Field(default_factory=list)

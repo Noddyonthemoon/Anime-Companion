@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import { DEFAULT_USER_SETTINGS } from "../../lib/difficulty";
 import type {
   SelectionTarget,
@@ -54,8 +54,18 @@ export function SubtitleReader({
   onAdjustBoundary,
   onSelect,
 }: SubtitleReaderProps) {
+  const [hideNonDialogue, setHideNonDialogue] = useState(false);
+
+  const nonDialogueTypes = new Set(["song_lyrics", "sfx", "label", "onscreen_text", "broadcast", "phone"]);
+  const hasNonDialogueLines = utterances.some((u) =>
+    nonDialogueTypes.has(u.cue_type ?? "dialogue")
+  );
+  const visibleUtterances = hideNonDialogue
+    ? utterances.filter((u) => !nonDialogueTypes.has(u.cue_type ?? "dialogue"))
+    : utterances;
+
   function handleReaderKeyDown(event: React.KeyboardEvent<HTMLElement>) {
-    if (!episodeId || utterances.length === 0) {
+    if (!episodeId || visibleUtterances.length === 0) {
       return;
     }
     const target = event.target as HTMLElement | null;
@@ -75,16 +85,16 @@ export function SubtitleReader({
 
     event.preventDefault();
     const currentIdx = selectedSelection
-      ? utterances.findIndex((u) => u.id === selectedSelection.utterance.id)
+      ? visibleUtterances.findIndex((u) => u.id === selectedSelection.utterance.id)
       : -1;
     const delta = key === "j" || key === "ArrowDown" ? 1 : -1;
     const nextIdx =
       currentIdx === -1
         ? delta > 0
           ? 0
-          : utterances.length - 1
-        : Math.max(0, Math.min(utterances.length - 1, currentIdx + delta));
-    const nextUtterance = utterances[nextIdx];
+          : visibleUtterances.length - 1
+        : Math.max(0, Math.min(visibleUtterances.length - 1, currentIdx + delta));
+    const nextUtterance = visibleUtterances[nextIdx];
     if (nextUtterance) {
       onSelect({
         episodeId,
@@ -154,7 +164,7 @@ export function SubtitleReader({
     );
   }
 
-  const utterancesById = new Map(utterances.map((u) => [u.id, u]));
+  const utterancesById = new Map(visibleUtterances.map((u) => [u.id, u]));
   const hasGroupedSequences = sequences.length > 0;
   const activeSequence = hasGroupedSequences
     ? sequences[Math.max(0, Math.min(sequences.length - 1, activeSequenceIndex))]
@@ -176,7 +186,9 @@ export function SubtitleReader({
           </p>
         </div>
         <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600">
-          {utterances.length} utterances
+          {hideNonDialogue && visibleUtterances.length !== utterances.length
+            ? `${visibleUtterances.length} of ${utterances.length} utterances`
+            : `${utterances.length} utterances`}
         </span>
       </div>
 
@@ -193,7 +205,13 @@ export function SubtitleReader({
       />
 
       {onUpdateSettings && (
-        <JlptSettings settings={settings} onChange={onUpdateSettings} />
+        <JlptSettings
+          settings={settings}
+          onChange={onUpdateSettings}
+          hideNonDialogue={hideNonDialogue}
+          onToggleHideNonDialogue={setHideNonDialogue}
+          hasNonDialogueLines={hasNonDialogueLines}
+        />
       )}
 
       <DifficultyLegend
@@ -261,7 +279,7 @@ export function SubtitleReader({
         </div>
       ) : (
         <div className="space-y-2.5">
-          {utterances.map((utt) => (
+          {visibleUtterances.map((utt) => (
             <UtteranceLine
               key={utt.id}
               episodeId={episodeId}

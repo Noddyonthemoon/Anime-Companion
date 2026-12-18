@@ -66,7 +66,7 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (!file) {
-      setError("Choose a .srt or .vtt file first.");
+      setError("Choose a .srt, .vtt, .ass, .ssa, or subtitle .txt file first.");
       return;
     }
 
@@ -112,7 +112,9 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
       className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3"
     >
       <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold text-slate-900">Upload Subtitle (.srt / .vtt)</h2>
+        <h2 className="text-sm font-semibold text-slate-900">
+          Upload Subtitle (.srt / .vtt / .ass / .ssa)
+        </h2>
         {isPreviewing && <span className="text-xs text-slate-500">Inspecting file...</span>}
       </div>
 
@@ -123,7 +125,7 @@ export function EpisodeUpload({ onUploaded }: EpisodeUploadProps) {
         <input
           id="subtitle-file"
           type="file"
-          accept=".srt,.vtt,text/vtt,application/x-subrip"
+          accept=".srt,.vtt,.ass,.ssa,.txt,text/vtt,application/x-subrip"
           onChange={handleFileChange}
           className="block w-full text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-800 hover:file:bg-slate-200"
         />

@@ -25,7 +25,12 @@ class Settings(BaseSettings):
     jmdict_path: Path = PROJECT_ROOT / "backend" / "data" / "dictionaries" / "jmdict-eng-3.6.2.json"
     jlpt_json_dir: Path = PROJECT_ROOT / "backend" / "data" / "jlpt" / "json"
     frequency_csv_path: Path = PROJECT_ROOT / "backend" / "data" / "frequency" / "jiten-anime-frequency.csv"
+    tatoeba_path: Path = PROJECT_ROOT / "backend" / "data" / "examples" / "jpn-eng_sentences.tsv"
     default_frequency_suppress_threshold: int = 2000
+
+    examples_quick_limit: int = 2
+    examples_deep_limit: int = 4
+    examples_min_corpus_before_no_ai: int = 2
 
     max_upload_bytes: int = 5 * 1024 * 1024
     max_cues_per_episode: int = 5000
@@ -125,6 +130,9 @@ class Settings(BaseSettings):
             if self.frequency_csv_path.is_absolute()
             else (PROJECT_ROOT / self.frequency_csv_path).resolve()
         )
+
+    def resolved_tatoeba_path(self) -> Path:
+        return self.tatoeba_path if self.tatoeba_path.is_absolute() else (PROJECT_ROOT / self.tatoeba_path).resolve()
 
 
 @lru_cache(maxsize=1)

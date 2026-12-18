@@ -281,4 +281,23 @@ See [`.env.example`](.env.example):
 - `MAX_UPLOAD_BYTES`: `5242880` (5 MiB)
 - `UTTERANCE_MAX_GAP_MS`: `500`
 - `UTTERANCE_MAX_CUES`: `3`
+- `TATOEBA_PATH`: `backend/data/examples/jpn-eng_sentences.tsv` (also falls back to `tatoeba_jpn_eng.tsv`)
+- `EXAMPLES_QUICK_LIMIT`: `2` (corpus examples only; 0 AI-generated on quick tier)
+- `EXAMPLES_DEEP_LIMIT`: `4` (corpus examples; AI fallback only when corpus `< 2`)
 - `NEXT_PUBLIC_API_BASE_URL`: `http://127.0.0.1:8000`
+
+---
+
+## Local Example Sentence Corpora (Milestone 5)
+
+Example retrieval is strictly **local-file-only** (no scraping, no runtime downloads, zero LLM calls).
+
+- **Tatoeba Japanese–English pairs (`CC-BY 2.0 FR`):**
+  - Place a Tatoeba TSV export at `backend/data/examples/jpn-eng_sentences.tsv` (or `tatoeba_jpn_eng.tsv`, or point `TATOEBA_PATH` at it).
+  - Supports 4-column exports (`jp_id\tjp_text\ten_id\ten_text`, UTF-8 / UTF-8 BOM, CRLF or LF, no header) as well as 3- and 2-column TSV fallbacks.
+  - Duplicate English translations for the same Japanese sentence are automatically collapsed to one shortest clean non-fragment translation (tie-broken by lowest numeric `en_id`).
+  - Tagged honestly as `neutral` register (not anime-colloquial).
+- **JMdict sense-linked examples (`CC BY-SA 4.0`, EDRDG):**
+  - Standard `jmdict-eng-3.6.2.json` contains **0 embedded `sense.examples`** (reported honestly by `/api/examples/search`).
+  - Replacing `JMDICT_PATH` with a `jmdict-examples-eng-*.json` build enables sense-linked dictionary examples automatically without code changes.
+- **External link-outs only:** Jisho and Weblio links are generated as static outbound URLs and are never fetched or scraped.

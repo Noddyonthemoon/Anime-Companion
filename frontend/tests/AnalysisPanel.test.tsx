@@ -130,7 +130,7 @@ test("test_quick_tier_shows_go_deeper_and_progressive_disclosure", () => {
   );
 
   expect(htmlQuick).toContain("quick tier");
-  expect(htmlQuick).toContain("Go deeper (alternatives, nuance &amp; up to 2 examples)");
+  expect(htmlQuick).toContain("Go deeper (alternatives, nuance &amp; up to 4 corpus examples)");
   expect(htmlQuick).toContain("Why Not Alternatives (0)");
   expect(htmlQuick).toContain("Nuance &amp; Pragmatics (casual)");
 
@@ -148,7 +148,7 @@ test("test_quick_tier_shows_go_deeper_and_progressive_disclosure", () => {
   );
   expect(htmlDeep).toContain("deep tier");
   expect(htmlDeep).toContain("Why Not Alternatives (1)");
-  expect(htmlDeep).toContain("Other Uses &amp; Related Expressions");
+  expect(htmlDeep).toContain("Other important uses &amp; Related Expressions");
   expect(htmlDeep).not.toContain("Go deeper");
 });
 

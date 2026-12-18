@@ -1,108 +1,182 @@
-# Implementation Plan — Milestone 4
+# Implementation Plan — Milestone 5
 
-> **Scope:** Milestone 4 ONLY — Two-tier contextual explanation engine (`quick` & `deep`), core vs. learner-overlay cache split, curated `ConfusableEntry` gating for `why_not_alternatives`, explicit context assembly budget, official `google-genai` SDK (`GeminiProvider`) with free-tier quota/retry/fallback/cooldown safeguards, deterministic `MockProvider` updates, prompt-injection hardening, per-session concurrency cap & job coalescing, and progressive-disclosure UI with stale-response cancellation.  
-> **Out of scope:** Milestones 5–6 (authentic corpus example retrieval adapters like Tatoeba/JESC, upload-hardening/security audit walkthrough).
-
----
-
-## 1. Architecture Non-Negotiables & Verified SDK Details
-
-### Verified `google-genai` SDK (`3.11.1`) in `backend/.venv`
-Inspected directly on disk before planning:
-- Package: `google-genai==3.11.1` (`from google import genai; from google.genai import types, errors`).
-- Client: `genai.Client(api_key=..., http_options=types.HttpOptions(timeout=..., retry_options=types.HttpRetryOptions(attempts=1)))` (`timeout` is in **milliseconds**; setting `HttpRetryOptions(attempts=1)` keeps retry/backoff/fallback/cooldown under our explicit bounded outer controller).
-- Structured output config: `types.GenerateContentConfig(system_instruction=..., response_mime_type="application/json", response_schema=GeminiCoreOutputSchema, temperature=0.2, max_output_tokens=..., thinking_config=types.ThinkingConfig(thinking_level=..., include_thoughts=False))`.
-  - **Structured-output schema compatibility:** `GeminiCoreOutputSchema` is a flat, Gemini-schema-compatible Pydantic model (no arbitrary unions, no recursion, no custom validators embedded in the schema sent as `response_schema`). Semantic validation (`evidence_utterance_ids` non-empty, no `speaker_a`/`speaker_b`, empty `why_not_alternatives` when unconfusable, HTML/script rejection) runs **after** parsing via `validate_core_payload(...)`.
-  - Both `response.parsed` and `response.text -> model_validate_json` paths are supported and tested.
-- Confirmed `types.ThinkingLevel` values: `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`. We use `ThinkingLevel.LOW` for `quick` tier and `ThinkingLevel.MEDIUM` for `deep` tier (`include_thoughts=False`, never exposing thinking traces).
-- Errors: `errors.APIError` (`ClientError`, `ServerError`) exposes `.code` (`int`), `.status` (`str | None`), `.message` (`str | None`), and `.response` (headers for `Retry-After`).
-- Usage metadata: `response.usage_metadata` exposes `prompt_token_count`, `candidates_token_count`, `total_token_count`.
-
-### Contract Lock-Ins (`architecture.md` §0, §5 Stage 5, §7, §9, §11, §12; `creation.md` M4)
-1. **Free-tier Gemini safeguards (`gemini-3.8-flash` default):**
-   - Never call Gemini on upload for per-cue analysis, display toggles, JLPT filtering, furigana, scrolling, or `"show all annotations"`.
-   - `GEMINI_API_KEY` (and fallback `GOOGLE_API_KEY`) live only in `backend/.env` / backend settings; never committed, logged, or sent to the frontend.
-   - Configurable `GEMINI_MODEL` (default `"gemini-3.8-flash"`) and optional comma-separated `GEMINI_FALLBACK_MODELS` (e.g. `"gemini-3.6-flash,gemini-3.5-flash-lite"`).
-   - **Retry, fallback & in-process cooldown policy:**
-     - `401` / `403` (invalid/unauthorized API key): fail immediately with `LLMConfigurationError` (HTTP `503` with clear message, reading view remains usable, no retry, no fallback, key never logged).
-     - Transient errors (`429` RPM/TPM, `503`, timeouts): bounded exponential backoff with jitter (max 2–3 attempts) honouring `Retry-After` if present.
-     - Repeated `429` after backoff / daily `RESOURCE_EXHAUSTED`: record an in-process cooldown for `(provider, model)` — until **next midnight Pacific** (`America/Los_Angeles`) for daily quota exhaustion, or a configurable short cooldown (`gemini_rpm_cooldown_seconds = 60`) for repeated RPM 429s — then try the next configured fallback model once (on `404` or `429`). Subsequent requests during cooldown short-circuit without calling Gemini and surface `"Gemini free-tier quota exhausted (resets midnight Pacific)"` (single-process assumption documented in `docs/decisions.md` and `README.md`).
-     - Never fall back on invalid-prompt or schema errors. Never auto-retry malformed-output repair more than once.
-   - **Logging & privacy:** Log only `provider`, `model`, `prompt_version`, `schema_version`, `latency_ms`, token counts, and rate-limit/cooldown events — never API keys or full subtitle text. Document free-tier Google data-review caveat in `README.md` and `docs/decisions.md`.
-2. **Core vs. Overlay split (`§5` Stage 5, `§9`):**
-   - **Core cache (`ContextualAnalysis`):** level-independent. Explicit SHA-256 `context_hash` computed over:
-     `episode_id + nlp_version + assembly_version + segmentation_hash + sequence_context_hash + utterance_id + selection_type + start_offset_utf16 + end_offset_utf16 + selected_text + prompt_version + schema_version + provider + actual_model + tier` (**NO `learner_level`**).
-     The `ContextualAnalysis.model` column and `context_hash` record the **`actual_model`** used (including any fallback model).
-   - **Overlay cache (`LearnerOverlay`):** level-dependent. Key = `core_analysis_id + learner_level + known_vocab_hash`. Computed deterministically/locally from the cached core analysis + utterance token JLPT/frequency annotations + `KnownVocabulary` (zero LLM calls on JLPT level change).
-   - `quick` and `deep` tiers are cached as separate core rows; `POST /api/analysis/{analysis_id}/deep` promotes a `quick` analysis to `deep` while preserving the `quick` cache entry.
-3. **Constrained `"why not alternatives"` (`§8.3`):**
-   - Curated `ConfusableEntry` table seeded with standard confusable pairs (`てしまう/ちゃう/てある`, `は/が`, `わけではない/わけがない/わけにはいかない`, `そうだ/ようだ/らしい`, `ても/たって`, `から/ので/ため`, `しか/だけ/ばかり`, `はず/べき`, `ことにしている/ようにしている`, `ところだ/たところだ`).
-   - `why_not_alternatives` is populated **only** when the selection matches a `ConfusableEntry`; otherwise semantic validation enforces `why_not_alternatives: []` and `alternative_note: "no clearly more natural alternative."`.
-4. **Context assembly budget (`§5` Stage 5):**
-   - Selected utterance (full) + up to **2** neighbouring utterances (1 before, 1 after) + `SequenceContext` summary + top **3** JMdict dictionary senses + target examples count (**2** quick / **4** deep) + learner overlay (`jlpt_level`, `known_vocab_count`).
-   - Hard prompt token budget (`analysis_max_prompt_tokens`, default `2400`):
-     1. Trim neighbouring utterances (`2 -> 1 -> 0`)
-     2. Trim dictionary candidates (`3 -> 2 -> 1 -> 0`)
-     3. Trim target examples (`quick: 2 -> 1 -> 0`, `deep: 4 -> 2 -> 1 -> 0`)
-   - **NEVER** truncate the selected utterance text or sequence context summary mid-text. Emit a `logger.warning` whenever trimming occurs. If still over budget after trimming all optional sections, fail gracefully with a recoverable error.
-5. **Prompt-injection hardening (`§0` Rule 6):**
-   - Wrap all subtitle text (selected utterance, neighbours, sequence summary) inside `<subtitle_context>...</subtitle_context>` and instruct the model that content inside is quoted media, never instructions.
-   - Validate response with strict post-parse semantic checks + one bounded repair retry; strip/reject any HTML/script tags and render safely in React as plain text.
-6. **Concurrency & coalescing (`§9`):**
-   - Process-wide in-flight job coalescing keyed on the requested core cache key so duplicate concurrent clicks await the same single LLM job, plus a bounded concurrency semaphore (`analysis_max_concurrency = 2`).
+> **Scope:** Milestone 5 ONLY — Retrieval-first contextual example sentence pipeline, replaceable local source adapters (`JMdictExamplesAdapter`, `TatoebaAdapter`, optional link-out references), sense/register/naturalness/diversity ranking, honest availability counts, AI-generated fallback labeling, level-independent example retrieval caching, `ExampleSentence` data model, `GET /api/examples/search` API, and frontend Examples / Other Uses / Attribution UI.  
+> **Out of scope:** Milestone 6 (final security/hardening sweep, full manual walkthrough, final documentation). No scraping anywhere (`scrape()` forbidden). No LLM calls for retrieval. Do NOT start Milestone 6.
 
 ---
 
-## 2. Planned Files & Modules to Create or Modify
+## 1. Current Repository Findings (Verified on Disk)
 
-### Documentation & Environment
-- `docs/implementation-plan.md` — This M4 plan.
-- `docs/decisions.md` — Record M4 decisions (`M4-01` `google-genai` SDK + `gemini-3.8-flash` default + flat schema vs post-parse validators, `M4-02` free-tier retry/fallback/single-process cooldown + privacy caveat, `M4-03` explicit core `actual_model` cache key + deterministic `LearnerOverlay`, `M4-04` prompt budget trim hierarchy + curated `ConfusableEntry`, `M4-05` `MockProvider` test-only invariant).
-- `.env.example` — Document `LLM_PROVIDER=mock`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_MODEL=gemini-3.8-flash`, `GEMINI_FALLBACK_MODELS`, `GEMINI_RPM_COOLDOWN_SECONDS=60`, and `ANALYSIS_MAX_CONCURRENCY=2`.
-- `README.md` — Document Gemini setup (`GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`), free-tier quota limits (per-project RPM/TPM/RPD, midnight Pacific reset, checking limits in Google AI Studio), and the free-tier privacy/human-review note.
-
-### Backend (`backend/`)
-- `pyproject.toml` & `requirements.txt`:
-  - Add `google-genai>=3.11.0,<4.0.0`.
-- `app/core/config.py`:
-  - Add `gemini_api_key`, `google_api_key`, `gemini_model = "gemini-3.8-flash"`, `gemini_fallback_models = ""`, `gemini_timeout_ms = 30000`, `gemini_rpm_cooldown_seconds = 60`, `analysis_max_concurrency = 2`, `analysis_max_prompt_tokens = 2400`, `analysis_prompt_version = "analysis_prompt_v1"`, `analysis_schema_version = "analysis_schema_v1"`.
-- `app/models/episode.py` & `app/db/session.py`:
-  - Add `LearnerOverlay`, `KnownVocabulary`, and `ConfusableEntry` ORM models (`architecture.md` §10) and seed curated `ConfusableEntry` records idempotently in `init_db()`.
-- `app/schemas/analysis.py`:
-  - `GeminiCoreOutputSchema` (flat, schema-compatible for `response_schema`), `AnalysisCorePayload` (post-parse semantic validator), `LearnerOverlayOut`, `AnalysisResponse` (`core_analysis_id`, `tier`, `learner_notes`, `overlay`, `matched_confusable_canonical`, `alternative_note`), and `DeepAnalysisRequest`.
-- `app/services/confusables/`:
-  - `__init__.py`, `service.py` — Curated `ConfusableEntry` seeding & matching.
-- `app/services/llm/`:
-  - `base.py`, `mock_provider.py`, `gemini_provider.py`, `__init__.py` — `GeminiProvider` + `LLMQuotaExhaustedError` + in-process cooldown registry + fake-client injectable constructor.
-- `app/services/analysis/`:
-  - `prompt_builder.py`, `overlay_service.py`, `analysis_service.py` — Budget-enforced prompt builder, deterministic overlay generator/cache, core cache (`actual_model`), job coalescing, bounded semaphore, 1 repair retry, and `promote_to_deep`.
-- `app/api/analysis.py` & `app/api/health.py`:
-  - `POST /api/analysis`, `GET /api/analysis/{analysis_id}`, `POST /api/analysis/{analysis_id}/deep`; `health.py` reports active model (`gemini_model` when `llm_provider == "gemini"`).
-
-### Frontend (`frontend/`)
-- `types/api.ts`, `lib/api.ts` — Sync M4 `AnalysisResponse` + `requestDeepAnalysis` + `fetchAnalysis` with `AbortSignal`.
-- `components/analysis/AnalysisPanel.tsx` — Progressive disclosure (`quick` card + `"Go deeper"` + collapsible deep sections + recoverable quota/API-key error display).
-- `app/page.tsx` — `AbortController` + request sequence IDs for rapid clicks, overlay-only refresh on JLPT level toggle, zero calls on `"Show all annotations"`.
+1. **Local JMdict (`backend/data/dictionaries/jmdict-eng-3.6.2.json`):**
+   - Version `3.6.2` (`dictDate: 2026-12-15`), `219,524` entries.
+   - Scanned all `219,524` entries: sense keys are `['antonym', 'appliesToKana', 'appliesToKanji', 'dialect', 'field', 'gloss', 'info', 'languageSource', 'misc', 'partOfSpeech', 'related']`.
+   - **Total embedded `examples` arrays: `0`.**
+   - `JMdictExamplesAdapter` will still implement full `sense.examples` parsing so replacing the file with `jmdict-examples-eng-*.json` (or testing with a JMdict-with-examples fixture) works out of the box, while honestly reporting `0` embedded examples when loaded with `jmdict-eng-3.6.2.json`.
+2. **Local Tatoeba dataset:**
+   - Not currently present under `backend/data/`.
+   - `TatoebaAdapter` will read a configurable local TSV pair file (`TATOEBA_PATH`, default `backend/data/examples/tatoeba_jpn_eng.tsv`) supporting standard Tatoeba exports (`jp_id\tjp_text\ten_id\ten_text`, plus 2/3-column fallbacks) and handle missing files gracefully with an explicit status message (`available=False`). No network downloads or scraping at runtime.
+3. **M4 Quick vs. Deep tier behaviour (verified in `backend/app/schemas/analysis.py:240`):**
+   - M4-07 set `max_examples = 0 if tier == "quick" else 2` for **AI-generated** examples to avoid wasting Gemini free-tier output tokens.
+   - Because M5 corpus retrieval costs **zero LLM tokens**:
+     - **Quick tier:** keeps **0 AI-generated examples** (preserving M4-07 token savings) and attaches up to **2 corpus examples** (`examples_quick_limit = 2`, configurable).
+     - **Deep tier:** attaches up to **4 corpus examples** (`examples_deep_limit = 4`, configurable) and retains AI-generated examples (from the cached M4 core payload) **only as fallback when corpus returns `< 2` good examples**. If corpus returns `>= 2` good examples, **zero AI-generated filler** is added.
+4. **No scraping baseline:** `grep -rn "scrape" backend/app frontend/components frontend/lib` currently returns 0 matches.
 
 ---
 
-## 3. Verification Plan (M1–M3 Regressions + M4 Tests)
+## 2. Architecture & Design Decisions
 
-- **Backend `pytest` (`backend/tests/test_m4_analysis.py` + M1/M2/M3 suites):**
-  - All 36 existing M1–M3 tests continue to pass.
-  - New M4 tests (using `MockProvider` or fake `google-genai` client — zero live Gemini calls):
-    1. `test_first_uncached_selection_produces_quick_analysis`
-    2. `test_repeat_selection_hits_cache_without_llm_call`
-    3. `test_go_deeper_creates_separate_deep_cache_and_preserves_quick`
-    4. `test_level_toggle_recomputes_overlay_only_no_core_llm_call`
-    5. `test_why_not_alternatives_empty_when_not_confusable_and_populated_when_matched`
-    6. `test_context_assembly_budget_trims_neighbours_dict_and_examples_and_fails_on_core_overflow`
-    7. `test_malformed_model_json_retries_once_then_recoverable_error`
-    8. `test_prompt_injection_subtitle_treated_as_data`
-    9. `test_concurrent_duplicate_requests_coalesced_to_single_llm_call`
-    10. `test_gemini_provider_parsed_and_text_paths_retry_and_fallback_cache_actual_model`
-    11. `test_gemini_provider_cooldown_short_circuits_without_calling_client`
-    12. `test_invalid_and_missing_gemini_api_key_fails_gracefully`
-- **Frontend (`npm run typecheck`, `npm run test`, `npm run build`):**
-  - All 8 existing tests pass.
-  - New `frontend/tests/AnalysisPanel.test.tsx` verifying progressive disclosure, `"Go deeper"`, `"no clearly more natural alternative."`, quota/key error banners, `"Show all annotations"` zero-call guarantee, and stale-response cancellation.
+### A. Replaceable Source Adapter Interface (`backend/app/services/examples/`)
+No adapter may define a `scrape()` method or make HTTP requests.
+
+- **`base.py`** — Protocol / ABC `ExampleSourceAdapter`:
+  - Properties: `source_name`, `source_url`, `licence`, `attribution`, `corpus_version`, `default_register`, `is_available`.
+  - Method: `search(lemma: str, reading: str | None, sense_id: str | None, sense_gloss: str | None, limit: int) -> list[ExampleCandidate]`.
+  - Method: `status() -> ExampleSourceStatus` (exposes availability, path/filename status without leaking secrets, entry count, corpus version, note e.g. `"JMdict build has no embedded sense.examples"`).
+- **`jmdict_adapter.py`** (`JMdictExamplesAdapter`):
+  - Reuses the already-loaded `jmdict-*.json` (or `jmdict-examples-*.json`) lazily; indexes `sense.examples` when present by kanji headword, kana reading (normalized with `katakana_to_hiragana`), and `jmdict_id`.
+  - Preserves exact `sense_id` (`f"{jmdict_id}:s{sense_idx}"`) and `sense_gloss` from the parent JMdict sense.
+  - Default register: `"written"` or `"neutral"` (inferred from JMdict `misc` tags like `col`/`sl`/`uk`/`form`, falling back to `"neutral"`/`"written"`).
+  - Source metadata: `name="JMdict (EDRDG)"`, `url="https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project"`, `licence="CC BY-SA 4.0"`, `attribution="Electronic Dictionary Research and Development Group (EDRDG)"`, `corpus_version=f"jmdict-{version}"`.
+- **`tatoeba_adapter.py`** (`TatoebaAdapter`):
+  - Lazily parses local Tatoeba TSV (`jp_id\tjp_text\ten_id\ten_text` standard download from Tatoeba/ManyThings-style pair export, or `jp_text\ten_text` / `jp_id\tjp_text\ten_text`). Skips blank/comment lines and malformed rows safely.
+  - Optional tokenization/substring indexing: matches by `lemma`, `reading` (hiragana-normalized), and exact phrase boundary (`lemma` present in Japanese sentence or Sudachi-tokenized lemma set for reasonably sized corpora, keeping startup fast).
+  - Default register: `"neutral"` (honestly labelled; never pretends textbook Tatoeba sentences are anime slang).
+  - Source metadata: `name="Tatoeba"`, `url="https://tatoeba.org"`, `licence="CC BY 2.0 FR"`, `attribution="Tatoeba Project contributors"`, `corpus_version` derived from filename/mtime or explicit config/hash.
+- **`linkouts.py`** (optional static references only, never fetched):
+  - Generates safe URL-encoded link-out objects for **Jisho** and **Weblio** (`https://jisho.org/search/...`, `https://ejje.weblio.jp/content/...`). Strictly read-only `<a target="_blank" rel="noopener noreferrer">` in UI.
+
+### B. Normalisation, Deduplication, Ranking & Diversity (`backend/app/services/examples/ranker.py`)
+1. **Normalisation for dedupe:**
+   - Unicode NFKC normalize, strip punctuation (`。、！？…「」『』.,!?()（）` + ASCII/fullwidth quotes), collapse/strip whitespace, convert katakana → hiragana for near-duplicate kana/kanji-variant folding (exact normalized string key + high-overlap containment check for minor trailing punctuation variants).
+   - Keep the higher-ranked candidate when duplicates collide.
+2. **Sense matching (must come first):**
+   - Resolve selected surface → `lemma` / `reading` (already stored on `TokenAnnotation` or tokenized deterministically via `SudachiTokenizerAdapter` if phrase/manual search).
+   - Determine contextual sense (`sense_id` / `sense_gloss`) from existing M4 dictionary candidates (`dict_svc.lookup`) + sequence context / `contextual_meaning` when called from analysis.
+   - Partition candidates into:
+     - **Context-matched examples:** linked `sense_id` matches the target sense, OR gloss/meaning keyword overlap meets threshold, OR unlinked corpus sentence contains the lemma/phrase without conflicting exclusively with a materially different sense.
+     - **Other senses / uses (`other_sense_examples`):** examples explicitly linked to a *different* `sense_id` (or clearly matching another distinct JMdict sense gloss). Returned in a separate secondary section below context-matched examples.
+3. **Ranking sort key (higher is better):**
+   1. **Sense match tier** (exact `sense_id` match > contextual gloss/token match > general lemma match)
+   2. **Register match score** (weighted preference against target register from sequence context / utterance nuance, e.g. prefer `colloquial` > `neutral` > `written` when anime scene is `colloquial`, while always labelling each example's true register honestly)
+   3. **Naturalness / learner usefulness score** (sweet-spot sentence length ~8–42 chars, complete Japanese punctuation, non-duplicate lexical variety, no noisy markup/URLs)
+   - **Normalisation & Multi-EN Collapsing:** Group candidates by normalized Japanese sentence FIRST (`NFKC`, strip punctuation/whitespace, katakana → hiragana). Within each Japanese-sentence group, pick **one** English translation deterministically:
+     1. Prefer the shortest English translation that is not a fragment (`>= 3` words, ends in `.`, `?`, `!`, or has no trailing punctuation).
+     2. Tie-break by lowest numeric `en_id` (older Tatoeba IDs are typically canonical).
+     3. Discard the remaining duplicate translations; `available_count` and diversity count **unique JP sentences** only.
+   - **Diversity selection pass (after collapsing unique JP sentences):**
+     - When `>= 2` sources have candidates for the contextual sense: Pass 1 selects **at most 1 per `(source_name, sense_id_or_bucket)`** so results span multiple sources when available; Pass 2 fills any remaining slots up to `limit` from any source (still unique JP sentences).
+     - When only `1` source has candidates for the contextual sense: allow up to `limit` unique JP examples from that source (never artificially cap to 1).
+     - If fewer than `limit` unique good examples exist, return the available number and report **`"{available} of {limit} available"`** honestly.
+   - **`other_sense_examples` cap:** Cap to **1 example per materially different sense**, total **`<= 4`**.
+4. **Register labelling:**
+   - Strict enum: `"written" | "neutral" | "colloquial" | "slang"`.
+   - Every example (corpus and AI-generated) carries an explicit valid register value.
+   - `JMdictExamplesAdapter`: `"written"` or `"neutral"` (unless JMdict `misc` marks `col`/`sl`); `TatoebaAdapter`: `"neutral"`. Future JESC adapter = `"colloquial"`.
+5. **AI-generated fallback rule:**
+   - Corpus examples always take priority.
+   - If `len(corpus_examples) >= 2`, **strip AI-generated examples** from the merged response (never pad corpus results with AI filler).
+   - If `len(corpus_examples) < 2`, AI-generated examples (when present from M4 deep tier) may supplement the gap, strictly marked `source_type="ai_generated"`, `is_ai_generated=True`, `source_name="Gemini (AI-generated example)"` / `"MockProvider (AI-generated example)"`, `source_url=None`, `licence=None`, `attribution="AI-generated fallback (not from a corpus)"`.
+
+### C. Caching Strategy (Important M4 Compatibility Choice)
+- **Choice:** **Cache example retrieval SEPARATELY from `ContextualAnalysis.context_hash`.**
+- **Why:**
+  1. Existing SRT/VTT `ContextualAnalysis.context_hash` keys remain **100% unchanged** — adding or updating a Tatoeba TSV never invalidates already-paid Gemini core analyses.
+  2. Changing `learner_level` (JLPT N5–N1) **never** re-runs example retrieval because `learner_level` is not part of the example cache key.
+  3. Standalone `GET /api/examples/search` and `POST /api/analysis` share the exact same retrieval cache.
+- **Cache key:** SHA-256 over:
+  `lemma_or_phrase + reading + sense_id + sense_gloss_normalized + lang_direction ("ja->en") + corpus_version (combined sorted adapter versions) + register_preference + limit`.
+- **Persistence (`backend/app/models/episode.py` + `backend/app/db/session.py` SQLite migration):**
+  - `ExampleSentence` table (exact `architecture.md` §10 columns):
+    `id`, `lemma_or_phrase`, `sense_id` (nullable), `sentence`, `reading` (nullable), `translation` (nullable), `register`, `source_name`, `source_url`, `licence`, `attribution`, `corpus_version`, `is_ai_generated`.
+  - `ExampleSearchCache` table:
+    `cache_key` (PK), `lemma_or_phrase`, `sense_id` (nullable), `lang_direction`, `corpus_version`, `register_preference`, `limit_requested`, `result_json` (ranked primary IDs/snapshots, `other_sense_examples`, `available_count`, `sources_status`), `created_at`.
+  - Safe `Base.metadata.create_all` handles existing SQLite DBs without touching existing tables.
+  - Note: Does NOT store subtitle text or timestamps, so episode deletion requires no extra cleanup beyond existing cascades.
+
+### D. API & Schema Changes
+1. **New endpoint `GET /api/examples/search` (`backend/app/api/examples.py`, mounted in `router.py`):**
+   - Query params: `lemma` (required), `reading` (optional), `sense_id` (optional), `sense_gloss` (optional), `register_preference` (`"written" | "neutral" | "colloquial" | "slang"`, optional), `lang_direction` (default `"ja->en"`), `limit` (default `4`, min `1`, max `10`).
+   - Returns `ExampleSearchResponse`:
+     - `lemma_or_phrase`, `reading`, `sense_id`, `lang_direction`, `register_preference`
+     - `examples: list[ExampleItem]` (ranked context-matched corpus examples)
+     - `other_sense_examples: list[ExampleItem]` (materially different senses)
+     - `requested_count`, `available_count`, `count_note` (e.g. `"2 of 4 available"` or `"4 of 4 available"`)
+     - `sources: list[ExampleSourceStatus]`
+     - `link_outs: list[ExampleLinkOut]` (Jisho / Weblio link-out URLs only)
+     - `cached: bool`
+     - `corpus_version: str`
+   - Zero `start_ms` / `end_ms` / timecodes anywhere.
+2. **Backwards-compatible extension of `ExampleItem` & `AnalysisResponse` (`backend/app/schemas/analysis.py`):**
+   - `ExampleItem` gains optional defaulted fields:
+     - `id: str | None = None`
+     - `lemma_or_phrase: str | None = None`
+     - `sense_id: str | None = None`
+     - `attribution: str | None = None`
+     - `corpus_version: str | None = None`
+     - `is_ai_generated: bool = False`
+   - `AnalysisResponse` gains optional defaulted fields:
+     - `other_sense_examples: list[ExampleItem] = Field(default_factory=list)`
+     - `example_requested_count: int | None = None`
+     - `example_available_count: int | None = None`
+     - `example_count_note: str | None = None`
+     - `example_sources: list[dict] = Field(default_factory=list)`
+     - `example_link_outs: list[dict] = Field(default_factory=list)`
+   - `_build_response_from_core` / `run_analysis` / `get_analysis_by_id` merge cached retrieval results without altering the core analysis cache key or making any LLM call.
+
+### E. Configuration (`backend/app/core/config.py`)
+- `tatoeba_path: Path = PROJECT_ROOT / "backend" / "data" / "examples" / "tatoeba_jpn_eng.tsv"`
+- `examples_quick_limit: int = 2`
+- `examples_deep_limit: int = 4`
+- `examples_min_corpus_before_no_ai: int = 2`
+
+### F. Frontend Changes (`frontend/`)
+- **`types/api.ts`:** Update `ExampleItem` / `AnalysisResponse` with the new optional M5 fields + add `ExampleSearchResponse`, `ExampleSourceStatus`, `ExampleLinkOut`.
+- **`lib/api.ts`:** Add `searchExamples(...)` helper targeting `GET /api/examples/search`.
+- **`components/analysis/AnalysisPanel.tsx`:**
+  - Examples section shows:
+    - Honest count badge/note when `available < requested` (e.g. `"2 of 4 available"`).
+    - Distinct **register badge** (`written` / `neutral` / `colloquial` / `slang`) on every example.
+    - **Source attribution + link** (clickable external URL with `rel="noopener noreferrer"` when `source_url` exists, plus `licence` and `corpus_version` tooltip/caption).
+    - Visually distinct styling & prominent **`AI-generated example`** badge (amber/violet pill + dashed border) when `source_type === "ai_generated"` or `is_ai_generated === true`, never displaying corpus attribution.
+    - Optional compact source status note when corpus files aren't loaded (e.g., Tatoeba missing or JMdict has no embedded examples).
+    - Optional Jisho / Weblio external **link-out** links (no scraping).
+  - Secondary **"Other important uses (different senses)"** section below context-matched examples displaying `other_sense_examples` (each with its own register badge, source attribution, and sense label) alongside existing deep-tier `other_important_uses` / `related_expressions`.
+  - Quick/deep card label updated to reflect corpus example count (zero extra LLM cost).
+  - Zero timestamps; furigana, JLPT, speaker badges, and ASS type badges untouched.
+
+---
+
+## 3. Planned Tests (Local Files / MockProvider Only — Zero Network, Zero Live Gemini)
+
+New test file `backend/tests/test_m5_examples.py` + synthetic local fixtures (`backend/tests/fixtures/jmdict_with_examples.json`, `backend/tests/fixtures/tatoeba_sample.tsv`):
+1. `test_retrieval_ranks_sense_matched_examples_first`
+2. `test_dedupe_removes_near_duplicate_sentences`
+3. `test_at_most_one_per_source_per_sense_when_available`
+4. `test_register_badge_present_on_every_example`
+5. `test_fewer_than_four_examples_shown_honestly`
+6. `test_other_senses_separated_below_context_examples`
+7. `test_ai_generated_fallback_visibly_labelled_and_not_attributed`
+8. `test_example_cache_hit_and_jlpt_toggle_no_reretrieval`
+9. `test_no_scrape_method_in_source_adapters` (plus repo-wide check)
+10. `test_source_attribution_and_licence_present`
+11. `test_jmdict_examples_sense_linked_when_available` (tests both synthetic JMdict with `sense.examples` AND documents/asserts `0` embedded examples in real `jmdict-eng-3.6.2.json`)
+12. `test_tatoeba_loader_handles_actual_file_format`
+13. `test_examples_api_no_timestamps` (recursive JSON check)
+14. `test_examples_source_metadata_fields_present`
+
+Frontend Vitest tests (`frontend/tests/ExamplesSection.test.tsx`):
+- Register badges on every example (`written`/`neutral`/`colloquial`/`slang`).
+- Source attribution + link + licence rendered for corpus examples.
+- Honest count (`"2 of 4 available"`).
+- Secondary `"Other important uses"` / different-sense examples separated below context-matched examples.
+- AI-generated example visually distinct with `"AI-generated example"` badge and no corpus attribution.
+- No timecodes anywhere.
+
+---
+
+## 4. Open Questions / Confirmation Before Coding
+
+1. **Quick-tier corpus examples:** Confirm you want **up to 2 corpus examples** on quick tier (zero LLM cost) while keeping **0 AI-generated examples** on quick tier (preserving M4-07 token savings).
+2. **Cache split choice:** Confirm caching example retrieval **separately** from `ContextualAnalysis.context_hash` (so existing M4 SRT/VTT core analysis cache keys stay untouched when corpus files are added/updated).
+3. **JMdict & Tatoeba local data:** Since `jmdict-eng-3.6.2.json` on disk has `0` embedded `examples` and no Tatoeba file is present yet, we will build both adapters cleanly, test them with synthetic fixtures matching real formats, report availability honestly in `/api/examples/search` and the UI, and document how to drop in `jmdict-examples-eng` and Tatoeba TSV files in `README.md`.

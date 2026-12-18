@@ -134,7 +134,10 @@ def test_first_uncached_selection_produces_quick_analysis(client: TestClient) ->
     assert body["contextual_meaning"]
     assert body["natural_translation"]
     assert body["why_this_expression"]
-    assert body["examples"] == []
+    assert body["examples"] is not None
+    # M5: Quick tier attaches 0 AI-generated examples + up to 2 corpus examples (zero LLM cost).
+    assert len(body["examples"]) <= 2
+    assert all(ex["source_type"] == "corpus" and not ex.get("is_ai_generated") for ex in body["examples"])
     assert body["overlay"]["learner_level"] == "N3"
 
 
@@ -195,7 +198,9 @@ def test_go_deeper_creates_separate_deep_cache_and_preserves_quick(
     assert quick_res.status_code == 200
     quick = quick_res.json()
     assert quick["tier"] == "quick"
-    assert quick["examples"] == []
+    # M5: Quick tier keeps 0 AI-generated examples + up to 2 corpus examples.
+    assert len(quick["examples"]) <= 2
+    assert all(ex["source_type"] == "corpus" and not ex.get("is_ai_generated") for ex in quick["examples"])
     assert quick["why_not_alternatives"] == []
 
     deep_res = client.post(
@@ -207,7 +212,8 @@ def test_go_deeper_creates_separate_deep_cache_and_preserves_quick(
     assert deep["tier"] == "deep"
     assert deep["id"] != quick["id"]
     assert deep["cached"] is False
-    assert len(deep["examples"]) == 2
+    # M5: Deep tier attaches up to 4 corpus examples (or AI fallback if corpus < 2).
+    assert 1 <= len(deep["examples"]) <= 4
     # 仕方ない matches seeded ConfusableEntry
     assert deep["matched_confusable_canonical"] == "仕方ない"
     assert len(deep["why_not_alternatives"]) >= 1

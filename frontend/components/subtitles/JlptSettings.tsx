@@ -30,9 +30,18 @@ export function FuriganaToggle({ enabled, onToggle }: FuriganaToggleProps) {
 interface JlptSettingsProps {
   settings: UserSettings;
   onChange: (patch: UserSettingsUpdate) => void;
+  hideNonDialogue?: boolean;
+  onToggleHideNonDialogue?: (hide: boolean) => void;
+  hasNonDialogueLines?: boolean;
 }
 
-export function JlptSettings({ settings, onChange }: JlptSettingsProps) {
+export function JlptSettings({
+  settings,
+  onChange,
+  hideNonDialogue = false,
+  onToggleHideNonDialogue,
+  hasNonDialogueLines = false,
+}: JlptSettingsProps) {
   return (
     <div
       aria-label="Reading display settings"
@@ -78,6 +87,18 @@ export function JlptSettings({ settings, onChange }: JlptSettingsProps) {
         />
         <span>Auto-explain easy words</span>
       </label>
+
+      {onToggleHideNonDialogue && hasNonDialogueLines && (
+        <label className="flex items-center gap-1.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={hideNonDialogue}
+            onChange={(e) => onToggleHideNonDialogue(e.target.checked)}
+            className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+          />
+          <span>Hide non-dialogue</span>
+        </label>
+      )}
 
       <label className="flex items-center gap-1.5">
         <span className="text-slate-600">Common speech top-N:</span>

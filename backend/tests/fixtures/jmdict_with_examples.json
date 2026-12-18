@@ -1,0 +1,124 @@
+{
+  "version": "3.6.2-ex-synthetic",
+  "words": [
+    {
+      "id": "1001",
+      "kanji": [{ "text": "かける", "common": true }],
+      "kana": [{ "text": "かける", "common": true }],
+      "sense": [
+        {
+          "partOfSpeech": ["v1"],
+          "misc": ["col"],
+          "gloss": [{ "text": "to make a phone call" }, { "text": "to call someone" }],
+          "examples": [
+            {
+              "text": "電話をかける",
+              "sentences": [
+                { "land": "jpn", "text": "後で電話をかけるよ。" },
+                { "land": "eng", "text": "I'll call you later." }
+              ]
+            },
+            {
+              "text": "もう一回かける",
+              "sentences": [
+                { "land": "jpn", "text": "もう一度だけかけてみるね。" },
+                { "land": "eng", "text": "I'll try calling one more time." }
+              ]
+            }
+          ]
+        },
+        {
+          "partOfSpeech": ["v1"],
+          "misc": ["form"],
+          "gloss": [{ "text": "to hang on a hook" }],
+          "examples": [
+            {
+              "text": "上着をかける",
+              "sentences": [
+                { "land": "jpn", "text": "上着を壁のフックにかける。" },
+                { "land": "eng", "text": "Hang your jacket on the wall hook." }
+              ]
+            }
+          ]
+        },
+        {
+          "partOfSpeech": ["v1"],
+          "misc": [],
+          "gloss": [{ "text": "to spend time" }],
+          "examples": [
+            {
+              "text": "時間をかける",
+              "sentences": [
+                { "land": "jpn", "text": "準備に時間をかける。" },
+                { "land": "eng", "text": "Spend time on preparation." }
+              ]
+            }
+          ]
+        },
+        {
+          "partOfSpeech": ["v1"],
+          "misc": [],
+          "gloss": [{ "text": "to sprinkle sauce" }],
+          "examples": [
+            {
+              "text": "ソースをかける",
+              "sentences": [
+                { "land": "jpn", "text": "サラダにソースをかける。" },
+                { "land": "eng", "text": "Pour sauce on the salad." }
+              ]
+            }
+          ]
+        },
+        {
+          "partOfSpeech": ["v1"],
+          "misc": [],
+          "gloss": [{ "text": "to lock a door" }],
+          "examples": [
+            {
+              "text": "鍵をかける",
+              "sentences": [
+                { "land": "jpn", "text": "玄関の鍵をかける。" },
+                { "land": "eng", "text": "Lock the front door." }
+              ]
+            }
+          ]
+        },
+        {
+          "partOfSpeech": ["v1"],
+          "misc": [],
+          "gloss": [{ "text": "to wear glasses" }],
+          "examples": [
+            {
+              "text": "眼鏡をかける",
+              "sentences": [
+                { "land": "jpn", "text": "彼はいつも眼鏡をかける。" },
+                { "land": "eng", "text": "He always wears glasses." }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "1002",
+      "kanji": [{ "text": "開く", "common": true }],
+      "kana": [{ "text": "ひらく", "common": true }],
+      "sense": [
+        {
+          "partOfSpeech": ["v5k"],
+          "misc": [],
+          "gloss": [{ "text": "to open" }],
+          "examples": [
+            {
+              "text": "ドアを開く",
+              "sentences": [
+                { "land": "jpn", "text": "静かに窓を開く。" },
+                { "land": "eng", "text": "Quietly open the window." }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

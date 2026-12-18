@@ -126,6 +126,12 @@ export interface Utterance {
   assembly_strategy: string;
   assembly_version: string;
   sequence_id: string | null;
+  cue_type?: string;
+  learner_text?: string | null;
+  speaker_name?: string | null;
+  speaker_cluster?: string | null;
+  speaker_attribution?: "explicit" | "unavailable";
+  is_offscreen?: boolean;
   tokens: TokenSpan[];
   grammar_matches: GrammarMatch[];
 }
@@ -171,6 +177,62 @@ export interface LearnerOverlay {
   overlay_cached: boolean;
 }
 
+export type ExampleRegister = "written" | "neutral" | "colloquial" | "slang";
+
+export interface ExampleSourceStatus {
+  source_name: string;
+  available: boolean;
+  corpus_version: string;
+  licence: string | null;
+  attribution: string;
+  source_url: string | null;
+  entry_count: number;
+  default_register: ExampleRegister;
+  note: string | null;
+}
+
+export interface ExampleLinkOut {
+  label: string;
+  url: string;
+  note: string;
+}
+
+export interface ExampleItem {
+  id?: string | null;
+  lemma_or_phrase?: string | null;
+  sense_id?: string | null;
+  sentence: string;
+  reading: string | null;
+  translation: string;
+  usage_note: string;
+  sense: string;
+  register: string;
+  source_type: "corpus" | "ai_generated";
+  source_name: string;
+  source_url: string | null;
+  licence: string | null;
+  attribution?: string | null;
+  corpus_version?: string | null;
+  is_ai_generated?: boolean;
+}
+
+export interface ExampleSearchResponse {
+  lemma_or_phrase: string;
+  reading: string | null;
+  sense_id: string | null;
+  lang_direction: string;
+  register_preference: ExampleRegister | null;
+  requested_count: number;
+  available_count: number;
+  count_note: string;
+  corpus_version: string;
+  cached: boolean;
+  examples: ExampleItem[];
+  other_sense_examples: ExampleItem[];
+  sources: ExampleSourceStatus[];
+  link_outs: ExampleLinkOut[];
+}
+
 export interface AnalysisResponse {
   id: string;
   core_analysis_id?: string | null;
@@ -209,18 +271,13 @@ export interface AnalysisResponse {
     level_estimate: string;
     confidence: "low" | "medium" | "high";
   }>;
-  examples: Array<{
-    sentence: string;
-    reading: string | null;
-    translation: string;
-    usage_note: string;
-    sense: string;
-    register: string;
-    source_type: "corpus" | "ai_generated";
-    source_name: string;
-    source_url: string | null;
-    licence: string | null;
-  }>;
+  examples: ExampleItem[];
+  other_sense_examples?: ExampleItem[];
+  example_requested_count?: number | null;
+  example_available_count?: number | null;
+  example_count_note?: string | null;
+  example_sources?: ExampleSourceStatus[];
+  example_link_outs?: ExampleLinkOut[];
   other_important_uses: string[];
   related_expressions: string[];
   learner_notes?: string[];

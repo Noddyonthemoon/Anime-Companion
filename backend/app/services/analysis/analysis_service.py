@@ -39,6 +39,10 @@ from app.services.analysis.prompt_builder import (
 )
 from app.services.confusables import ConfusableMatch, ConfusableTokenInfo, get_confusables_service
 from app.services.dictionary import get_dictionary_service
+from app.services.examples import (
+    get_example_retrieval_service,
+    merge_corpus_and_ai_examples,
+)
 from app.services.llm import (
     LLMAnalysisError,
     LLMProvider,
@@ -247,14 +251,62 @@ def _build_response_from_core(
     overlay: LearnerOverlayOut,
     matched_confusable_canonical: str | None,
     cached: bool,
+    db: Session | None = None,
+    settings: Settings | None = None,
 ) -> AnalysisResponse:
     is_mock = record.provider == "mock"
+    tier_name: Literal["quick", "deep"] = "deep" if record.tier == "deep" else "quick"
     disclaimer = (
         "Mock analysis mode (LLM_PROVIDER=mock). "
         "Set LLM_PROVIDER=gemini with GEMINI_API_KEY for live Gemini explanations."
         if is_mock
         else None
     )
+
+    merged_examples = list(core_payload.examples)
+    other_sense_examples = []
+    req_count: int | None = None
+    avail_count: int | None = None
+    count_note: str | None = None
+    ex_sources: list[dict] = []
+    ex_link_outs: list[dict] = []
+
+    if db is not None and settings is not None:
+        # Retrieval-first M5 corpus enrichment (separate cache; zero LLM tokens; level-independent).
+        ex_limit = (
+            settings.examples_quick_limit
+            if tier_name == "quick"
+            else settings.examples_deep_limit
+        )
+        ex_svc = get_example_retrieval_service(settings)
+        lemma_for_search = (core_payload.lemma or record.selected_text).strip()
+        if lemma_for_search and record.selection_type in {"word", "phrase", "grammar"}:
+            ex_res = ex_svc.search(
+                db=db,
+                lemma=lemma_for_search,
+                reading=core_payload.reading,
+                sense_id=None,
+                sense_gloss=core_payload.contextual_meaning,
+                register_preference=core_payload.nuance.register_label,
+                lang_direction="ja->en",
+                limit=ex_limit,
+                other_sense_cap=4,
+            )
+            (
+                merged_examples,
+                other_sense_examples,
+                req_count,
+                avail_count,
+                count_note,
+            ) = merge_corpus_and_ai_examples(
+                corpus_response=ex_res,
+                ai_examples=list(core_payload.examples),
+                tier=tier_name,
+                min_corpus_before_no_ai=settings.examples_min_corpus_before_no_ai,
+            )
+            ex_sources = [s.model_dump() for s in ex_res.sources]
+            ex_link_outs = [lo.model_dump() for lo in ex_res.link_outs]
+
     return AnalysisResponse(
         id=record.id,
         core_analysis_id=record.id,
@@ -262,7 +314,7 @@ def _build_response_from_core(
         utterance_id=record.utterance_id,
         provider=record.provider,
         model=record.model,
-        tier="deep" if record.tier == "deep" else "quick",
+        tier=tier_name,
         cached=cached,
         is_mock=is_mock,
         selection=SelectionInfo(
@@ -289,7 +341,13 @@ def _build_response_from_core(
         matched_confusable_canonical=matched_confusable_canonical,
         nuance=core_payload.nuance,
         grammar=list(core_payload.grammar),
-        examples=list(core_payload.examples),
+        examples=merged_examples,
+        other_sense_examples=other_sense_examples,
+        example_requested_count=req_count,
+        example_available_count=avail_count,
+        example_count_note=count_note,
+        example_sources=ex_sources,
+        example_link_outs=ex_link_outs,
         other_important_uses=list(core_payload.other_important_uses),
         related_expressions=list(core_payload.related_expressions),
         learner_notes=list(overlay.learner_notes),
@@ -511,6 +569,8 @@ def run_analysis(
                 overlay=overlay,
                 matched_confusable_canonical=matched_canonical,
                 cached=True,
+                db=db,
+                settings=settings,
             )
 
     # Cache miss -> assemble bounded context and run coalesced LLM call
@@ -731,6 +791,8 @@ def run_analysis(
         overlay=overlay,
         matched_confusable_canonical=matched_canonical,
         cached=was_cached,
+        db=db,
+        settings=settings,
     )
 
 
@@ -767,6 +829,8 @@ def get_analysis_by_id(
         overlay=overlay,
         matched_confusable_canonical=matched_canonical,
         cached=True,
+        db=db,
+        settings=settings,
     )
 
 
