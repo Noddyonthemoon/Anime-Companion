@@ -1,0 +1,36 @@
+﻿[Script Info]
+Title: Synthetic Bilingual Fansub
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[Assfonts Rename Info]
+SomeFont=ABCDEFGH
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Noto Sans,50,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1
+Style: Dial-CHI,Noto Sans SC,65,&H00F5F5F5,&H000000FF,&H001E1E1E,&H00646464,0,0,0,0,100,100,2,0,1,2,0,2,10,10,50,1
+Style: Dial-JPN,Noto Sans JP,50,&H00F5F5F5,&H000000FF,&H001E1E1E,&H00646464,0,0,0,0,100,100,1.5,0,1,2,0,2,10,10,10,1
+Style: Dial-JPN-TOP,Noto Sans JP,45,&H00F5F5F5,&H000000FF,&H001E1E1E,&H00646464,0,0,0,0,100,100,1.5,0,1,2,0,8,10,10,20,1
+Style: OP-JPN,Noto Sans JP,60,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,1,0,1,2,0,8,10,10,15,1
+Style: OP-JPN-Blur,Noto Sans JP,60,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,1,0,1,0,0,8,10,10,15,1
+Style: ED-JPN,Noto Sans JP,60,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,1,0,1,0,0,8,10,10,15,1
+Style: Screen,Noto Sans SC,45,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1
+Style: Staff,Noto Sans SC,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,8,10,10,20,1
+
+[Events]
+Format: Style, Layer, Start, End, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0,0:00:00.00,0:00:00.00,,0,0,0,,Staff note
+Dialogue: Staff,0,0:00:00.00,0:00:04.00,,0,0,0,,本字幕仅供学习测试
+Dialogue: Screen,0,0:00:01.00,0:00:03.00,,0,0,0,,{\p1}m 0 0 l 100 0 100 100 0 100{\p0}
+Dialogue: Screen,0,0:00:01.00,0:00:03.00,,0,0,0,,{\pos(300,200)}教学楼入口
+Dialogue: OP-JPN,1,0:00:05.00,0:00:09.00,,0,0,0,,{\fad(200,200)}走る風の向こうへ
+Dialogue: OP-JPN-Blur,0,0:00:05.00,0:00:09.00,,0,0,0,,{\blur15}{\fad(200,200)}走る風の向こうへ
+Dialogue: Dial-CHI,0,0:00:10.00,0:00:12.00,,0,0,0,,你准备好了吗？
+Dialogue: Dial-JPN,0,0:00:10.00,0:00:12.00,,0,0,0,,準備はいい？
+Dialogue: Dial-JPN-TOP,7,0:00:11.00,0:00:13.00,,0,0,0,,お先にどうぞ！
+Dialogue: Dial-CHI,0,0:00:12.20,0:00:14.00,,0,0,0,,约定
+Dialogue: Dial-JPN,0,0:00:12.20,0:00:14.00,,0,0,0,,約束
+Dialogue: Dial-JPN,0,0:00:15.00,0:00:17.00,,0,0,0,,ああ, 本当に\Nよかったね！
+Dialogue: ED-JPN,0,0:00:20.00,0:00:24.00,,0,0,0,,{\fad(300,300)}また明日会おう

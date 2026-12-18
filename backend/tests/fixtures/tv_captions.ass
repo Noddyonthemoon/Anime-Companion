@@ -1,0 +1,27 @@
+[Script Info]
+Title: Synthetic TV Captions
+ScriptType: v4.00+
+PlayResX: 960
+PlayResY: 540
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,MS PGothic,36,&H00FFFFFF,&H000000FF,&H00000000,&H7F000000,-1,0,0,0,100,100,2,0,1,2,2,1,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\pos(180,400)\c&H00FFFF00}♬「青い{\fscx50}空{\fscx100}の下で」
+Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\pos(500,490)\c&H0000FFFF\fscx50}（{\fscx100}ミナ{\fscx50}）{\fscx100}ハル{\fscx50}！
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\pos(200,430)\c&H00FFFF00}えっと{\fscx50}　{\fscx100}今日は➡
+Dialogue: 0,0:00:06.00,0:00:08.50,Default,,0,0,0,,{\pos(200,430)\c&H00FFFF00}図書館へ行く予定だよ{\fscx50}。
+Dialogue: 0,0:00:06.00,0:00:08.50,Default,,0,0,0,,{\pos(520,490)}（ドアの開く音）
+Dialogue: 0,0:00:09.00,0:00:11.00,Default,,0,0,0,,{\pos(200,430)\c&H00FFFF00}《ここは静かだ{\fscx50}。
+Dialogue: 0,0:00:11.00,0:00:13.00,Default,,0,0,0,,{\pos(200,430)\c&H00FFFF00}ページをめくる音だけ。
+Dialogue: 0,0:00:13.00,0:00:15.00,Default,,0,0,0,,{\pos(200,430)\c&H00FFFF00}少し落ち着く》
+Dialogue: 0,0:00:16.00,0:00:18.00,Default,,0,0,0,,{\pos(200,430)}📱（着信音）
+Dialogue: 0,0:00:19.00,0:00:21.50,Default,,0,0,0,,{\pos(200,430)}🔊次の駅は➡
+Dialogue: 0,0:00:21.50,0:00:24.00,Default,,0,0,0,,{\pos(200,430)}中央公園です。
+Dialogue: 0,0:00:25.00,0:00:27.50,Default,,0,0,0,,{\pos(200,430)\fscx50}(({\c&H0000FFFF\fscx100}もうすぐ着くよ{\c&H00FFFFFF\fscx50}))
+Dialogue: 0,0:00:28.00,0:00:30.00,Default,,0,0,0,,{\pos(220,430)\fscx50}（{\fscx100}ケン{\fscx50}）
+Dialogue: 0,0:00:28.00,0:00:30.00,Default,,0,0,0,,{\pos(240,490)}わかった、待ってるよ。
+Dialogue: 0,0:00:31.00,0:00:33.00,Default,,0,0,0,,{\pos(200,430)\c&H00FFFF00}今日もいい天気😊だね{\c&H00FFFFFF}。
