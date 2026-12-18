@@ -28,14 +28,10 @@ node_modules/
 .next/
 npm-debug.log*
 .deno/
+*.tsbuildinfo
 
 # OS / Editor
 .DS_Store
 *.swp
 .vscode/
 .idea/
-
-
-
-
-
