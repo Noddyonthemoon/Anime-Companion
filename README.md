@@ -1,6 +1,6 @@
 # Anime Japanese Learning Companion
 
-A desktop-first web application for studying Japanese through anime subtitles. Upload `.srt` or `.vtt` subtitle files, read clean utterance-grouped lines **without timestamp clutter**, inspect local JMdict definitions and JLPT/anime-frequency tags, and request two-tier contextual explanations.
+A desktop-first web application for studying Japanese through anime or any japanese media subtitles. Upload `.srt` or `.vtt` subtitle files, read clean utterance-grouped lines **without timestamp clutter**, inspect local JMdict definitions and JLPT/anime-frequency tags, and request two-tier contextual explanations.
 
 > **Current status:** Milestones 0–4 complete.  
 > **Deployment model:** Single-user, single-process local personal tool (no multi-tenant auth).
