@@ -134,8 +134,150 @@ def _emit_literal_with_eol_normalization(
     return raw_utf16_cursor, display_utf16_cursor
 
 
-def transform_raw_to_display(raw_text: str) -> RawToDisplayResult:
+ASS_BLOCK_RE = re.compile(r"\{[^}\r\n]*\}")
+ASS_DRAW_TAG_RE = re.compile(r"\\p(\d+)(?![a-zA-Z])")
+ASS_TRANSPARENT_ALPHA_RE = re.compile(r"\\(?:alpha|1a)&H([0-9A-Fa-f]{2})&?")
+ASS_RESET_TAG_RE = re.compile(r"\\r(?:[^\\}]*)")
+
+
+def _update_ass_visibility_state(
+    block: str, drawing_mode: bool, invisible_alpha: bool
+) -> tuple[bool, bool]:
+    inner = block[1:-1]
+    for match in ASS_DRAW_TAG_RE.finditer(inner):
+        drawing_mode = int(match.group(1)) > 0
+
+    if ASS_RESET_TAG_RE.search(inner):
+        invisible_alpha = False
+
+    has_t_anim = "\\t(" in inner or "\\t (" in inner
+    if not has_t_anim:
+        for alpha_match in ASS_TRANSPARENT_ALPHA_RE.finditer(inner):
+            val = int(alpha_match.group(1), 16)
+            invisible_alpha = val == 0xFF
+    return drawing_mode, invisible_alpha
+
+
+def _emit_ass_literal_chunk(
+    chunk: str,
+    raw_utf16_cursor: int,
+    display_utf16_cursor: int,
+    segments: list[OffsetSegment],
+    display_parts: list[str],
+) -> tuple[int, int]:
+    """Emit literal ASS text with `\\N`, `\\n`, `\\h`, and CRLF normalization."""
+    i = 0
+    n = len(chunk)
+    buf_start = 0
+
+    def flush_plain(end_idx: int) -> None:
+        nonlocal raw_utf16_cursor, display_utf16_cursor
+        if end_idx > buf_start:
+            raw_utf16_cursor, display_utf16_cursor = _emit_literal_with_eol_normalization(
+                chunk[buf_start:end_idx],
+                raw_utf16_cursor,
+                display_utf16_cursor,
+                segments,
+                display_parts,
+            )
+
+    while i < n:
+        if chunk[i] == "\\" and i + 1 < n and chunk[i + 1] in ("N", "n", "h"):
+            flush_plain(i)
+            esc = chunk[i + 1]
+            replacement = "\n" if esc == "N" else (" " if esc == "n" else "\u00a0")
+            display_parts.append(replacement)
+            segments.append(
+                OffsetSegment(
+                    raw_start_utf16=raw_utf16_cursor,
+                    raw_end_utf16=raw_utf16_cursor + 2,
+                    display_start_utf16=display_utf16_cursor,
+                    display_end_utf16=display_utf16_cursor + 1,
+                    op="normalize_eol",
+                )
+            )
+            raw_utf16_cursor += 2
+            display_utf16_cursor += 1
+            i += 2
+            buf_start = i
+        else:
+            i += 1
+
+    flush_plain(n)
+    return raw_utf16_cursor, display_utf16_cursor
+
+
+def transform_raw_to_display_ass(raw_text: str) -> RawToDisplayResult:
+    """Transform ASS/SSA cue text to display text with exact UTF-16 offset provenance."""
+    segments: list[OffsetSegment] = []
+    display_parts: list[str] = []
+    raw_utf16_cursor = 0
+    display_utf16_cursor = 0
+    cp_cursor = 0
+    drawing_mode = False
+    invisible_alpha = False
+
+    def emit_strip(text_part: str) -> None:
+        nonlocal raw_utf16_cursor
+        u16_len = utf16_len(text_part)
+        if u16_len == 0:
+            return
+        segments.append(
+            OffsetSegment(
+                raw_start_utf16=raw_utf16_cursor,
+                raw_end_utf16=raw_utf16_cursor + u16_len,
+                display_start_utf16=display_utf16_cursor,
+                display_end_utf16=display_utf16_cursor,
+                op="strip",
+            )
+        )
+        raw_utf16_cursor += u16_len
+
+    for match in ASS_BLOCK_RE.finditer(raw_text):
+        start_cp, end_cp = match.span()
+        if start_cp > cp_cursor:
+            literal = raw_text[cp_cursor:start_cp]
+            if drawing_mode or invisible_alpha:
+                emit_strip(literal)
+            else:
+                raw_utf16_cursor, display_utf16_cursor = _emit_ass_literal_chunk(
+                    literal, raw_utf16_cursor, display_utf16_cursor, segments, display_parts
+                )
+        block_text = raw_text[start_cp:end_cp]
+        drawing_mode, invisible_alpha = _update_ass_visibility_state(
+            block_text, drawing_mode, invisible_alpha
+        )
+        emit_strip(block_text)
+        cp_cursor = end_cp
+
+    if cp_cursor < len(raw_text):
+        literal = raw_text[cp_cursor:]
+        if drawing_mode or invisible_alpha:
+            emit_strip(literal)
+        else:
+            raw_utf16_cursor, display_utf16_cursor = _emit_ass_literal_chunk(
+                literal, raw_utf16_cursor, display_utf16_cursor, segments, display_parts
+            )
+
+    display_text = "".join(display_parts)
+    plain_text = " ".join(line.strip() for line in display_text.split("\n") if line.strip())
+
+    return RawToDisplayResult(
+        raw_text=raw_text,
+        display_text=display_text,
+        plain_text=plain_text,
+        transform_version=TRANSFORM_VERSION,
+        raw_utf16_length=raw_utf16_cursor,
+        display_utf16_length=display_utf16_cursor,
+        segments=segments,
+    )
+
+
+def transform_raw_to_display(raw_text: str, subtitle_format: str = "srt") -> RawToDisplayResult:
     """Strip SRT/VTT/ASS markup and normalize line endings with an exact UTF-16 offset map."""
+    if subtitle_format in ("ass", "ssa"):
+        return transform_raw_to_display_ass(raw_text)
+
     segments: list[OffsetSegment] = []
     display_parts: list[str] = []
     raw_utf16_cursor = 0
@@ -245,10 +387,11 @@ def verify_token_roundtrip(
     raw_to_display_map: dict,
     display_start_utf16: int,
     display_end_utf16: int,
+    subtitle_format: str = "srt",
 ) -> tuple[str, tuple[int, int], str]:
     """Verify `raw -> display -> token -> raw` roundtrip for a span and return `(disp_slice, raw_span, roundtrip_disp)`."""
     disp_slice = slice_utf16(display_text, display_start_utf16, display_end_utf16)
     raw_start, raw_end = map_display_span_to_raw(raw_to_display_map, display_start_utf16, display_end_utf16)
     raw_slice = slice_utf16(raw_text, raw_start, raw_end)
-    roundtrip_display = transform_raw_to_display(raw_slice).display_text
+    roundtrip_display = transform_raw_to_display(raw_slice, subtitle_format=subtitle_format).display_text
     return disp_slice, (raw_start, raw_end), roundtrip_display

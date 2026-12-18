@@ -22,7 +22,11 @@ class BaseGroup:
 
 
 def extract_utterance_speaker(utterance: Utterance, cues_by_id: dict[str, SubtitleCue]) -> str | None:
-    """Return explicit VTT `<v Speaker>` label if present on the utterance's cues, else None."""
+    """Return explicit speaker label if present (VTT `<v Speaker>` or explicit ASS label), else None.
+
+    Anonymous ASS color clusters (`speaker_cluster`) are intentionally excluded here so they
+    never fabricate explicit participants or speaker identities.
+    """
     for cue_id in utterance.cue_ids:
         cue = cues_by_id.get(cue_id)
         if cue is None:
@@ -32,6 +36,10 @@ def extract_utterance_speaker(utterance: Utterance, cues_by_id: dict[str, Subtit
             speaker = match.group(1).strip()
             if speaker:
                 return speaker
+    if getattr(utterance, "speaker_attribution", "unavailable") == "explicit":
+        explicit_name = getattr(utterance, "speaker_name", None)
+        if explicit_name and explicit_name.strip():
+            return explicit_name.strip()
     return None
 
 
@@ -71,6 +79,24 @@ def compute_segmentation_hash(
         "sequence_max_utterances": sequence_max_utterances,
         "boundary_layout": boundary_layout,
     }
+    has_ass_semantics = any(
+        getattr(u, "cue_type", "dialogue") != "dialogue"
+        or getattr(u, "speaker_name", None) is not None
+        or getattr(u, "speaker_cluster", None) is not None
+        or bool(getattr(u, "is_offscreen", False))
+        for u in utterances
+    )
+    if has_ass_semantics:
+        payload["ass_semantics"] = [
+            [
+                u.id,
+                getattr(u, "cue_type", "dialogue"),
+                getattr(u, "speaker_name", None),
+                getattr(u, "speaker_cluster", None),
+                bool(getattr(u, "is_offscreen", False)),
+            ]
+            for u in utterances
+        ]
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
         "utf-8"
     )
@@ -102,10 +128,18 @@ def build_base_groups(
         prev_text = current[-1].text.rstrip()
         ends_sentence = bool(prev_text) and prev_text[-1] in SENTENCE_END_CHARS
 
+        prev_type = getattr(current[-1], "cue_type", "dialogue")
+        curr_type = getattr(utt, "cue_type", "dialogue")
+        stream_shift = (
+            (prev_type in ("song_lyrics", "broadcast", "onscreen_text") or curr_type in ("song_lyrics", "broadcast", "onscreen_text"))
+            and prev_type != curr_type
+        )
+
         should_split = (
             len(current) >= max_utterances
             or gap_ms > max_gap_ms
             or (gap_ms > (max_gap_ms // 2) and ends_sentence)
+            or stream_shift
         )
 
         if should_split:

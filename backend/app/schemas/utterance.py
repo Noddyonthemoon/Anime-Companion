@@ -72,6 +72,12 @@ class UtteranceOut(BaseModel):
     assembly_strategy: str
     assembly_version: str
     sequence_id: str | None = None
+    cue_type: str = "dialogue"
+    learner_text: str | None = None
+    speaker_name: str | None = None
+    speaker_cluster: str | None = None
+    speaker_attribution: Literal["explicit", "unavailable"] = "unavailable"
+    is_offscreen: bool = False
     tokens: list[TokenOut]
     grammar_matches: list[GrammarMatchOut] = Field(default_factory=list)
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
+from app.services.subtitles.ass_parser import ASSParseError, ASSParseStats, parse_ass_events
+from app.services.subtitles.ass_semantics import extract_ass_semantics
 from app.services.subtitles.raw_to_display import RawToDisplayResult, transform_raw_to_display
 
 PARSER_VERSION = "v1"
@@ -30,6 +32,14 @@ class ParsedCue:
     display_text: str
     plain_text: str
     raw_to_display_map: dict
+    cue_type: str = "dialogue"
+    learner_text: str | None = None
+    speaker_name: str | None = None
+    speaker_cluster: str | None = None
+    speaker_attribution: str = "unavailable"
+    is_offscreen: bool = False
+    has_continuation: bool = False
+    ass_metadata: dict | None = None
 
 
 def _parse_timestamp_ms(ts: str) -> int:
@@ -211,9 +221,65 @@ def parse_vtt(text: str, max_cues: int = 5000) -> list[ParsedCue]:
     ]
 
 
+def parse_ass_with_stats(
+    text: str, subtitle_format: str = "ass", max_cues: int = 5000
+) -> tuple[list[ParsedCue], ASSParseStats]:
+    try:
+        parsed_ass = parse_ass_events(text, subtitle_format=subtitle_format, max_cues=max_cues)
+    except ASSParseError as exc:
+        raise SubtitleParseError(str(exc)) from exc
+
+    semantic_cues = extract_ass_semantics(parsed_ass.events)
+    cues: list[ParsedCue] = []
+    for order, sem in enumerate(semantic_cues):
+        ev = sem.event
+        cues.append(
+            ParsedCue(
+                cue_order=order,
+                start_ms=ev.start_ms,
+                end_ms=ev.end_ms,
+                raw_text=ev.transformed.raw_text,
+                display_text=ev.transformed.display_text,
+                plain_text=ev.transformed.plain_text,
+                raw_to_display_map=ev.transformed.to_map_dict(),
+                cue_type=sem.cue_type,
+                learner_text=sem.learner_text,
+                speaker_name=sem.speaker_name,
+                speaker_cluster=sem.speaker_cluster,
+                speaker_attribution=sem.speaker_attribution,
+                is_offscreen=sem.is_offscreen,
+                has_continuation=sem.has_continuation,
+                ass_metadata={
+                    "style": ev.style,
+                    "visual_lane": ev.visual_lane,
+                    "alignment": ev.alignment,
+                    "layer": ev.layer,
+                    "pos_x": ev.pos_x,
+                    "pos_y": ev.pos_y,
+                    "margin_l": ev.margin_l,
+                    "margin_r": ev.margin_r,
+                    "margin_v": ev.margin_v,
+                    "dominant_color": ev.dominant_color,
+                    "color_spans": [cs.to_dict() for cs in ev.color_spans],
+                    "has_karaoke": ev.has_karaoke,
+                    "has_blur": ev.has_blur,
+                    "has_animation": ev.has_animation,
+                },
+            )
+        )
+    return cues, parsed_ass.stats
+
+
+def parse_ass(text: str, subtitle_format: str = "ass", max_cues: int = 5000) -> list[ParsedCue]:
+    cues, _ = parse_ass_with_stats(text, subtitle_format=subtitle_format, max_cues=max_cues)
+    return cues
+
+
 def parse_subtitles(text: str, subtitle_format: str, max_cues: int = 5000) -> list[ParsedCue]:
     if subtitle_format == "srt":
         return parse_srt(text, max_cues=max_cues)
     if subtitle_format == "vtt":
         return parse_vtt(text, max_cues=max_cues)
+    if subtitle_format in ("ass", "ssa"):
+        return parse_ass(text, subtitle_format=subtitle_format, max_cues=max_cues)
     raise SubtitleParseError(f"Unsupported subtitle format: {subtitle_format}")

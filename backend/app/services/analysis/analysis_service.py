@@ -94,6 +94,23 @@ def compute_sequence_context_hash(seq: SequenceContext | None) -> str:
     ).hexdigest()
 
 
+def _utterance_ass_meta_hint(utterance: Utterance) -> str | None:
+    parts: list[str] = []
+    ctype = getattr(utterance, "cue_type", "dialogue")
+    if ctype and ctype != "dialogue":
+        parts.append(ctype)
+    if getattr(utterance, "is_offscreen", False):
+        parts.append("offscreen")
+    if (
+        getattr(utterance, "speaker_attribution", "unavailable") == "explicit"
+        and getattr(utterance, "speaker_name", None)
+    ):
+        parts.append(str(utterance.speaker_name).strip())
+    elif getattr(utterance, "speaker_cluster", None):
+        parts.append(str(utterance.speaker_cluster))
+    return "|".join(parts) if parts else None
+
+
 def compute_core_cache_key(
     *,
     episode_id: str,
@@ -111,6 +128,7 @@ def compute_core_cache_key(
     provider: str,
     actual_model: str,
     tier: str,
+    ass_meta_hint: str | None = None,
 ) -> str:
     """Explicit level-independent core cache key (Clarification #2).
 
@@ -133,6 +151,8 @@ def compute_core_cache_key(
         "actual_model": actual_model,
         "tier": tier,
     }
+    if ass_meta_hint is not None:
+        payload["ass_meta_hint"] = ass_meta_hint
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -417,6 +437,7 @@ def run_analysis(
         db.get(SequenceContext, utterance.sequence_id) if utterance.sequence_id else None
     )
     seq_ctx_hash = compute_sequence_context_hash(seq_ctx)
+    ass_meta_hint = _utterance_ass_meta_hint(utterance)
 
     # Check level-independent core cache across primary / last-healthy / fallback models
     t_req = time.perf_counter()
@@ -443,6 +464,7 @@ def run_analysis(
             provider=llm.provider_name,
             actual_model=model_name,
             tier=request.tier,
+            ass_meta_hint=ass_meta_hint,
         )
         existing = db.scalar(
             select(ContextualAnalysis).where(
@@ -581,6 +603,7 @@ def run_analysis(
             max_prompt_tokens=tier_budget,
             learner_level_hint=None,  # keep core prompt level-independent
             known_vocab_count=len(known_lemmas),
+            utterance_meta_hint=ass_meta_hint,
         )
     except AnalysisBudgetExceededError as exc:
         raise LLMAnalysisError(str(exc)) from exc
@@ -601,6 +624,7 @@ def run_analysis(
         provider=llm.provider_name,
         actual_model=requested_model,
         tier=request.tier,
+        ass_meta_hint=ass_meta_hint,
     )
 
     gen = _coalesced_generate(
@@ -642,6 +666,7 @@ def run_analysis(
         provider=llm.provider_name,
         actual_model=gen.actual_model,
         tier=request.tier,
+        ass_meta_hint=ass_meta_hint,
     )
 
     # Check if a concurrent worker already stored this exact actual_model key (synchronized per-process)

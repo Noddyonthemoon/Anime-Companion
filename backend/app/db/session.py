@@ -51,14 +51,44 @@ def init_db(engine: Engine | None = None) -> None:
     Base.metadata.create_all(bind=target)
     if target.dialect.name == "sqlite":
         with target.begin() as conn:
+            cue_cols = {
+                row[1]
+                for row in conn.exec_driver_sql("PRAGMA table_info(subtitle_cues)").fetchall()
+            }
+            if cue_cols:
+                for col_name, col_ddl in (
+                    ("cue_type", "VARCHAR(32) NOT NULL DEFAULT 'dialogue'"),
+                    ("learner_text", "TEXT"),
+                    ("speaker_name", "VARCHAR(128)"),
+                    ("speaker_cluster", "VARCHAR(64)"),
+                    ("speaker_attribution", "VARCHAR(32) NOT NULL DEFAULT 'unavailable'"),
+                    ("is_offscreen", "BOOLEAN NOT NULL DEFAULT 0"),
+                    ("has_continuation", "BOOLEAN NOT NULL DEFAULT 0"),
+                    ("ass_metadata", "JSON"),
+                ):
+                    if col_name not in cue_cols:
+                        conn.exec_driver_sql(
+                            f"ALTER TABLE subtitle_cues ADD COLUMN {col_name} {col_ddl}"
+                        )
+
             utt_cols = {
                 row[1]
                 for row in conn.exec_driver_sql("PRAGMA table_info(utterances)").fetchall()
             }
-            if utt_cols and "grammar_matches" not in utt_cols:
-                conn.exec_driver_sql(
-                    "ALTER TABLE utterances ADD COLUMN grammar_matches JSON NOT NULL DEFAULT '[]'"
-                )
+            if utt_cols:
+                for col_name, col_ddl in (
+                    ("grammar_matches", "JSON NOT NULL DEFAULT '[]'"),
+                    ("cue_type", "VARCHAR(32) NOT NULL DEFAULT 'dialogue'"),
+                    ("learner_text", "TEXT"),
+                    ("speaker_name", "VARCHAR(128)"),
+                    ("speaker_cluster", "VARCHAR(64)"),
+                    ("speaker_attribution", "VARCHAR(32) NOT NULL DEFAULT 'unavailable'"),
+                    ("is_offscreen", "BOOLEAN NOT NULL DEFAULT 0"),
+                ):
+                    if col_name not in utt_cols:
+                        conn.exec_driver_sql(
+                            f"ALTER TABLE utterances ADD COLUMN {col_name} {col_ddl}"
+                        )
 
             ep_cols = {
                 row[1]

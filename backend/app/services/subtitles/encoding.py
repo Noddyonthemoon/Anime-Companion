@@ -44,11 +44,33 @@ class EncodingResult:
 def _preview_lines(text: str, limit: int = 6) -> list[str]:
     lines = [line.strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
     non_empty = [line for line in lines if line]
+    dialogue_lines = [line for line in non_empty if line.lower().startswith("dialogue:")]
+    if dialogue_lines:
+        previews: list[str] = []
+        for dline in dialogue_lines:
+            # Show trailing text field preview after ASS metadata columns
+            parts = dline.split(",", 9)
+            payload = parts[-1].strip() if parts else dline
+            if payload:
+                previews.append(payload[:120])
+            if len(previews) >= limit:
+                break
+        if previews:
+            return previews
     return non_empty[:limit]
 
 
 def _has_subtitle_markers(text: str) -> bool:
-    return "-->" in text or text.lstrip("\ufeff \t\r\n").startswith("WEBVTT")
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if "-->" in text or stripped.startswith("WEBVTT"):
+        return True
+    lowered = stripped.lower()
+    if any(
+        marker in lowered
+        for marker in ("[script info]", "[v4+ styles]", "[v4 styles]", "[events]")
+    ):
+        return True
+    return "\ndialogue:" in lowered or lowered.startswith("dialogue:")
 
 
 def _try_decode(raw_bytes: bytes, encoding: str) -> str | None:

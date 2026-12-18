@@ -48,6 +48,7 @@ class SequenceInputItem:
     speaker_attribution: Literal["unavailable", "explicit"]
     turn_order: tuple[str, ...]
     suggested_label: str | None = None
+    utterance_hints: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -51,8 +51,10 @@ from app.services.subtitles.validator import (
     validate_upload_bytes,
 )
 from app.services.utterances.assembler import (
+    ASS_ASSEMBLY_VERSION,
     ASSEMBLY_VERSION,
     CueInput,
+    assemble_utterances_ass,
     assemble_utterances_v1,
 )
 
@@ -222,6 +224,8 @@ def create_episode_from_upload(
     grammar_detector = get_grammar_detector(jlpt_svc)
     dataset_version = f"{jlpt_svc.dataset_version}+{freq_svc.dataset_version}"
 
+    is_ass_format = subtitle_format in ("ass", "ssa")
+
     try:
         stored_path.write_bytes(raw_bytes)
 
@@ -240,7 +244,7 @@ def create_episode_from_upload(
             status="ready",
             parser_version=PARSER_VERSION,
             raw_to_display_transform_version=TRANSFORM_VERSION,
-            assembly_version=ASSEMBLY_VERSION,
+            assembly_version=ASS_ASSEMBLY_VERSION if is_ass_format else ASSEMBLY_VERSION,
             nlp_version=tokenizer.version,
             segmentation_version=settings.segmentation_version,
             sequence_status="skipped" if skip_sequence_context else "pending",
@@ -251,6 +255,7 @@ def create_episode_from_upload(
         cue_inputs: list[CueInput] = []
         for parsed in parsed_cues:
             cue_id = str(uuid.uuid4())
+            ass_meta = parsed.ass_metadata or {}
             cue_rec = SubtitleCue(
                 id=cue_id,
                 episode_id=episode_id,
@@ -261,6 +266,14 @@ def create_episode_from_upload(
                 display_text=parsed.display_text,
                 plain_text=parsed.plain_text,
                 raw_to_display_map=parsed.raw_to_display_map,
+                cue_type=parsed.cue_type,
+                learner_text=parsed.learner_text,
+                speaker_name=parsed.speaker_name,
+                speaker_cluster=parsed.speaker_cluster,
+                speaker_attribution=parsed.speaker_attribution,
+                is_offscreen=parsed.is_offscreen,
+                has_continuation=parsed.has_continuation,
+                ass_metadata=parsed.ass_metadata,
             )
             cue_records.append(cue_rec)
             cue_inputs.append(
@@ -270,16 +283,33 @@ def create_episode_from_upload(
                     start_ms=parsed.start_ms,
                     end_ms=parsed.end_ms,
                     display_text=parsed.display_text,
+                    cue_type=parsed.cue_type,
+                    learner_text=parsed.learner_text,
+                    speaker_name=parsed.speaker_name,
+                    speaker_cluster=parsed.speaker_cluster,
+                    speaker_attribution=parsed.speaker_attribution,
+                    is_offscreen=parsed.is_offscreen,
+                    has_continuation=parsed.has_continuation,
+                    visual_lane=ass_meta.get("visual_lane"),
+                    pos_x=ass_meta.get("pos_x"),
+                    pos_y=ass_meta.get("pos_y"),
                 )
             )
         db.add_all(cue_records)
         db.flush()
 
-        assembled = assemble_utterances_v1(
-            cue_inputs,
-            max_gap_ms=settings.utterance_max_gap_ms,
-            max_cues=settings.utterance_max_cues,
-        )
+        if is_ass_format:
+            assembled = assemble_utterances_ass(
+                cue_inputs,
+                max_gap_ms=settings.utterance_max_gap_ms,
+                max_cues=settings.utterance_max_cues,
+            )
+        else:
+            assembled = assemble_utterances_v1(
+                cue_inputs,
+                max_gap_ms=settings.utterance_max_gap_ms,
+                max_cues=settings.utterance_max_cues,
+            )
 
         cue_by_id = {c.id: c for c in cue_records}
         utterance_records: list[Utterance] = []
@@ -299,6 +329,12 @@ def create_episode_from_upload(
                 cue_offset_map=[entry.to_dict() for entry in utt.cue_offset_map],
                 assembly_strategy=utt.assembly_strategy,
                 assembly_version=utt.assembly_version,
+                cue_type=utt.cue_type,
+                learner_text=utt.learner_text,
+                speaker_name=utt.speaker_name,
+                speaker_cluster=utt.speaker_cluster,
+                speaker_attribution=utt.speaker_attribution,
+                is_offscreen=utt.is_offscreen,
             )
             utterance_records.append(utt_rec)
 
@@ -524,6 +560,14 @@ def _utterance_to_out(utt: Utterance) -> UtteranceOut:
         assembly_strategy=utt.assembly_strategy,
         assembly_version=utt.assembly_version,
         sequence_id=utt.sequence_id,
+        cue_type=utt.cue_type or "dialogue",
+        learner_text=utt.learner_text,
+        speaker_name=utt.speaker_name,
+        speaker_cluster=utt.speaker_cluster,
+        speaker_attribution=(
+            "explicit" if utt.speaker_attribution == "explicit" else "unavailable"
+        ),
+        is_offscreen=bool(utt.is_offscreen),
         tokens=[
             TokenOut(
                 id=tok.id,

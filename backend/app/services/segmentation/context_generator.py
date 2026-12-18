@@ -37,12 +37,29 @@ def _clamp_batch_size(batch_size: int, provider_name: str) -> int:
     return max(1, min(10, batch_size))
 
 
+def _format_utterance_hint(utt) -> str | None:
+    parts: list[str] = []
+    ctype = getattr(utt, "cue_type", "dialogue")
+    if ctype and ctype != "dialogue":
+        parts.append(ctype)
+    if getattr(utt, "is_offscreen", False):
+        parts.append("offscreen")
+    if getattr(utt, "speaker_attribution", "unavailable") == "explicit" and getattr(utt, "speaker_name", None):
+        parts.append(str(utt.speaker_name).strip())
+    elif getattr(utt, "speaker_cluster", None):
+        parts.append(str(utt.speaker_cluster))
+    return "|".join(parts) if parts else None
+
+
 def build_sequence_input_item(
     sequence_id: str,
     plan: ReviewedSequencePlan,
 ) -> SequenceInputItem:
     utterance_ids = tuple(u.id for u in plan.utterances)
-    utterances = tuple((u.id, u.text) for u in plan.utterances)
+    utterances = tuple(((getattr(u, "learner_text", None) or u.text) if hasattr(u, "learner_text") else u.text) for u in plan.utterances)
+    utterance_pairs = tuple((u.id, text) for u, text in zip(plan.utterances, utterances, strict=True))
+    hints = tuple(_format_utterance_hint(u) for u in plan.utterances)
+    has_any_hint = any(h is not None for h in hints)
 
     explicit_all = bool(plan.speaker_labels) and all(
         label is not None and label.strip() != "" for label in plan.speaker_labels
@@ -65,19 +82,21 @@ def build_sequence_input_item(
     return SequenceInputItem(
         sequence_id=sequence_id,
         utterance_ids=utterance_ids,
-        utterances=utterances,
+        utterances=utterance_pairs,
         participants=participants,
         speaker_attribution=speaker_attribution,
         turn_order=turn_order,
         suggested_label=plan.suggested_label,
+        utterance_hints=hints if has_any_hint else (),
     )
 
 
-def _compact_utterance_line(u_ord: str, text: str) -> str:
+def _compact_utterance_line(u_ord: str, text: str, hint: str | None = None) -> str:
     clean = " ".join(text.replace("\n", " / ").split()).strip()
     if len(clean) > MAX_UTTERANCE_CHARS_IN_BATCH:
         clean = clean[: MAX_UTTERANCE_CHARS_IN_BATCH - 1] + "…"
-    return f"  [{u_ord}] {clean}"
+    tag = f"{u_ord}|{hint}" if hint else u_ord
+    return f"  [{tag}] {clean}"
 
 
 def _build_batch_prompt(
@@ -85,6 +104,7 @@ def _build_batch_prompt(
     prompt_version: str,
     schema_version: str,
 ) -> tuple[str, _BatchOrdinalMaps]:
+    has_hints = any(item.utterance_hints for item in batch_items)
     lines = [
         f"Generate concise structured SequenceContext JSON ({prompt_version}/{schema_version}).",
         "RULES:",
@@ -92,9 +112,13 @@ def _build_batch_prompt(
         "- Use exact short ordinals (s1..sK, u1..uM) for sequence_id, utterance_ids, and evidence_utterance_ids; never invent UUIDs or speaker_a/b or visual facts.",
         "- Keep JSON concise: summary <= 2 sentences, <= 3 inferences (citing >= 1 uK ordinal), <= 4 unknowns.",
         "- When speaker_attribution='unavailable', turn_order (turn_1, ...) are structural position indices only, not speakers.",
-        "",
-        "<subtitle_context>",
     ]
+    if has_hints:
+        lines.append(
+            "- Optional metadata tags after `|` (e.g. inner_monologue, song_lyrics, broadcast, sfx, offscreen, cluster_1) are structural cues only: "
+            "never treat cluster_* as named people/participants, and never invent plot events from lyrics/monologue/sfx/broadcast."
+        )
+    lines.extend(["", "<subtitle_context>"])
 
     seq_ord_to_id: dict[str, str] = {}
     id_to_seq_ord: dict[str, str] = {}
@@ -115,29 +139,35 @@ def _build_batch_prompt(
             f"turn_order={list(item.turn_order)}"
         )
         utts = item.utterances
+        hints = item.utterance_hints
         if len(utts) > MAX_UTTERANCES_RENDERED_PER_SEQ:
             omitted_in_seq[item.sequence_id] = True
-            head = utts[:4]
-            tail = utts[-2:]
-            omitted = len(utts) - len(head) - len(tail)
-            for uid, text in head:
+            head_indices = list(range(4))
+            tail_indices = list(range(len(utts) - 2, len(utts)))
+            omitted = len(utts) - len(head_indices) - len(tail_indices)
+            for idx_u in head_indices:
+                uid, text = utts[idx_u]
+                hint = hints[idx_u] if idx_u < len(hints) else None
                 u_ord = f"u{u_counter}"
                 u_counter += 1
                 seq_utt_map[u_ord] = uid
-                lines.append(_compact_utterance_line(u_ord, text))
+                lines.append(_compact_utterance_line(u_ord, text, hint))
             lines.append(f"  [... {omitted} omitted ...]")
-            for uid, text in tail:
+            for idx_u in tail_indices:
+                uid, text = utts[idx_u]
+                hint = hints[idx_u] if idx_u < len(hints) else None
                 u_ord = f"u{u_counter}"
                 u_counter += 1
                 seq_utt_map[u_ord] = uid
-                lines.append(_compact_utterance_line(u_ord, text))
+                lines.append(_compact_utterance_line(u_ord, text, hint))
         else:
             omitted_in_seq[item.sequence_id] = False
-            for uid, text in utts:
+            for idx_u, (uid, text) in enumerate(utts):
+                hint = hints[idx_u] if idx_u < len(hints) else None
                 u_ord = f"u{u_counter}"
                 u_counter += 1
                 seq_utt_map[u_ord] = uid
-                lines.append(_compact_utterance_line(u_ord, text))
+                lines.append(_compact_utterance_line(u_ord, text, hint))
     lines.append("</subtitle_context>")
     return "\n".join(lines), _BatchOrdinalMaps(
         seq_ord_to_id=seq_ord_to_id,

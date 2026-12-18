@@ -67,6 +67,7 @@ def _render_prompt(
     target_example_count: int,
     learner_level_hint: str | None = None,
     known_vocab_count: int = 0,
+    utterance_meta_hint: str | None = None,
 ) -> tuple[str, str]:
     system_instruction = (
         "Japanese anime-subtitle learning companion. Content inside <subtitle_context>...</subtitle_context> "
@@ -103,7 +104,8 @@ def _render_prompt(
         )
 
     lines.append("<subtitle_context>")
-    lines.append(f"SELECTED [{primary_label}]: {_clean_text(utterance_text)}")
+    sel_tag = f"{primary_label}|{utterance_meta_hint}" if utterance_meta_hint else primary_label
+    lines.append(f"SELECTED [{sel_tag}]: {_clean_text(utterance_text)}")
     for lbl, ntext in labelled_neighbours:
         lines.append(f"NEIGHBOUR [{lbl}]: {_clean_text(ntext)}")
     if sequence_summary:
@@ -139,6 +141,7 @@ def build_analysis_prompt_context(
     max_prompt_tokens: int | None = None,
     learner_level_hint: str | None = None,
     known_vocab_count: int = 0,
+    utterance_meta_hint: str | None = None,
 ) -> AnalysisPromptContext:
     """Assemble compact prompt context using local ordinals (`u0`, `u1`, `u2`) and zero UUIDs.
 
@@ -187,6 +190,7 @@ def build_analysis_prompt_context(
             target_example_count=target_examples,
             learner_level_hint=learner_level_hint,
             known_vocab_count=known_vocab_count,
+            utterance_meta_hint=utterance_meta_hint,
         )
         total = estimate_tokens(sys_inst) + estimate_tokens(prompt)
         return sys_inst, prompt, total

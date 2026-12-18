@@ -83,6 +83,14 @@ class SubtitleCue(Base):
         String(36), ForeignKey("utterances.id", ondelete="SET NULL"), nullable=True, index=True
     )
     raw_to_display_map: Mapped[dict] = mapped_column(JSON, nullable=False)
+    cue_type: Mapped[str] = mapped_column(String(32), nullable=False, default="dialogue")
+    learner_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    speaker_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    speaker_cluster: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    speaker_attribution: Mapped[str] = mapped_column(String(32), nullable=False, default="unavailable")
+    is_offscreen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    has_continuation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ass_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     episode: Mapped["Episode"] = relationship(back_populates="cues")
     tokens: Mapped[list["TokenAnnotation"]] = relationship(
@@ -110,6 +118,12 @@ class Utterance(Base):
     sequence_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("sequence_contexts.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    cue_type: Mapped[str] = mapped_column(String(32), nullable=False, default="dialogue")
+    learner_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    speaker_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    speaker_cluster: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    speaker_attribution: Mapped[str] = mapped_column(String(32), nullable=False, default="unavailable")
+    is_offscreen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     grammar_matches: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
 
     episode: Mapped["Episode"] = relationship(back_populates="utterances")
